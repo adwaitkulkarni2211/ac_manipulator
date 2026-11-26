@@ -1,0 +1,5 @@
+tinytuya>=1.15.0
+httpx>=0.27.0
+python-dotenv>=1.0.1
+pycryptodome>=3.20.0
+tuya-mobile>=1.2.0

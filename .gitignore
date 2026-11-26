@@ -1,0 +1,28 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Recon & Captures (may contain device IDs, IPs, or auth tokens)
+recon/captures/
+*.mitm
+*.apk
+*.xapk
+*.so
+*.har
+*.log
+tinytuya.json
+devices.json
+snapshot.json
+.tuya_dp_cache.json
+
