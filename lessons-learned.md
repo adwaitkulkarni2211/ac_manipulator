@@ -58,13 +58,24 @@ Key findings from protocol reverse-engineering, Cloud API probing, and live hard
 10. **Louver control uses pulse-stepping (`step`, DP 124):**
     - Rather than setting an absolute angle (`1..5`), this unit exposes `step=True` (`124`), which physically steps the vent blade once per pulse (and `vertical_shake`/`horizontal_shake` for continuous swing). Waiting ~`0.7s` between pulses and after power-on ensures steps register reliably.
 
+11. **Hardware timers (`count_on` DP 110 & `count_off` DP 119) — silent triggers & firmware limits:**
+    - **`count_on` accepts 1-minute steps, sets silently when `digit_light=False`, and turns ON with zero beep:**
+      - Setting `count_on=1` while `Power=False, digit_light=True` beeped once, persisted as `1`, and powered the unit ON after 1 minute silently (`0` beeps, digits + Wi-Fi LED ON afterward).
+      - Setting `count_on=30` while `Power=False, digit_light=False` persisted as `30` (`(False, False, 30)`), stayed **silent (`0` beeps)**, and kept `digit_light=False`.
+    - **`count_off` requires >= ~26–30 minutes (`30` works, `<= 25` reverts to `0`):** Live probes while `Power=True, digit_light=False` showed `1, 2, 5, 10, 15, 20, 25` all reverted to `0`, while `30 -> 30`, `45 -> 45` (not locked to 30-min multiples above 30), `60 -> 60`, and `0 -> 0`. All `count_off` updates stayed **silent** and kept `digit_light=False`. When `count_off` finishes and turns the AC off, it powers OFF with **zero beep** and resets **`digit_light=True`** in standby (requiring a post-off `digit_light=False` to turn off the Wi-Fi LED).
+    - **`count_off` and `count_on` are mutually exclusive (single timer slot):** Sending `count_on=60` while `count_off=30` was active wiped `count_off` back to `0` (`(power=True, count_off=0, count_on=0)`), and sending both `{count_off: 30, count_on: 60}` together resulted in `count_off=0, count_on=60`. Therefore, for "off in 30m, on at 3am", you must arm `count_off` first, wait for it to power OFF, and only then arm `count_on`.
+    - **Post-off fan run-on after sustained cooling:** After running in `cold` mode (`~17` min) and issuing `turn_off(keep_leds_off=True)`, the vent closed and LEDs went dark (`Power=False, digit_light=False`), while the indoor blower continued running (typical coil-drying fan run-on after cooling). Turning off/overriding with the physical IR remote stopped the fan and reset `digit_light=True` (turning the Wi-Fi LED back on).
+
 ---
 
 ## 4. Networking, Security & Future Automation Notes
 
-11. **Certificate pinning & network sandboxing during recon:**
+12. **Certificate pinning & network sandboxing during recon:**
     - Many iOS apps use TLS pinning (`recon/captures/mitm_tls_errors.jsonl`), and sandboxed shells on Windows block LAN sockets (`WSAEACCES 10013`), causing empty scans unless run on the open host LAN.
     - Keep `recon/captures/` gitignored (`.gitignore`), as raw JSON captures contain `local_key`, `device_id`, MAC addresses, and location coordinates.
 
-12. **Future Milestone 2 (GitHub Actions scheduling caveat):**
+13. **Transient Cloud `online: false` reports:**
+    - Observed `/v1.0/devices/{id}` temporarily reporting `online: false` even though the unit still responded when poked from the Smart Life app (after which Cloud immediately synced back to `online: true`). Automated schedulers should account for brief stale `online: false` reads or retry cleanly.
+
+14. **Future Milestone 2 (GitHub Actions scheduling caveat):**
     - Tuya Cloud commands take effect in ~1–2 seconds, but GitHub Actions `schedule` crons have `>=5`-minute granularity and variable queue delays. Exact-minute triggers ("turn off in 30 minutes", "on at 3:00 AM") will benefit from an exact-time webhook trigger or polling design when building Milestone 2.

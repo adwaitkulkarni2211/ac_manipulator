@@ -1,4 +1,4 @@
-"""Unit tests for CarrierAC DP schema, Cloud/Local clients, and CLI."""
+"""Unit tests for CarrierAC DP schema, Cloud client, and CLI."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import MagicMock
 
 from ac_controller import ACState, CarrierAC, CarrierACError
-from ac_controller.cli import build_parser, resolve_common_flags
+from ac_controller.cli import build_parser
 from ac_controller.dps import resolve_dp_code
 
 
@@ -55,7 +55,6 @@ class CarrierACClientTests(unittest.TestCase):
             device_id="dev123",
             access_id="id",
             access_secret="sec",
-            transport="cloud",
             cloud_client=mock_cloud,
         )
         state = ac.get_status()
@@ -83,31 +82,28 @@ class CarrierACClientTests(unittest.TestCase):
         sent_props = json.loads(call_args.kwargs["post"]["properties"])
         self.assertEqual(sent_props, {"digit_light": False})
 
-    def test_local_status_and_set(self) -> None:
-        mock_local = MagicMock()
-        mock_local.status.return_value = {
-            "dps": {"1": True, "2": 23, "4": "cold", "5": "1", "109": 26, "113": False}
-        }
-        mock_local.set_multiple_values.return_value = {"devId": "dev123"}
+    def test_cloud_turn_off_blanks_standby_led(self) -> None:
+        mock_cloud = MagicMock()
+        mock_cloud.sendcommand.return_value = {"success": True, "result": True}
+        mock_cloud.cloudrequest.return_value = {"success": True, "result": True}
 
         ac = CarrierAC(
             device_id="dev123",
-            local_ip="192.168.1.180",
-            local_key="secret",
-            transport="local",
-            local_device=mock_local,
+            access_id="id",
+            access_secret="sec",
+            cloud_client=mock_cloud,
         )
-        state = ac.get_status()
-        self.assertTrue(state.power)
-        self.assertEqual(state.temp_set, 23)
-        self.assertFalse(state.digit_light)
-
         ac.turn_off(keep_leds_off=True, post_off_delay_s=0)
-        self.assertEqual(mock_local.set_multiple_values.call_count, 2)
-        first_call = mock_local.set_multiple_values.call_args_list[0].args[0]
-        second_call = mock_local.set_multiple_values.call_args_list[1].args[0]
-        self.assertEqual(first_call, {"1": False})
-        self.assertEqual(second_call, {"113": False})
+
+        mock_cloud.sendcommand.assert_called_once_with(
+            "dev123",
+            {"commands": [{"code": "switch", "value": False}]},
+        )
+        call_args = mock_cloud.cloudrequest.call_args
+        self.assertEqual(call_args.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
+        self.assertEqual(call_args.kwargs["action"], "POST")
+        sent_props = json.loads(call_args.kwargs["post"]["properties"])
+        self.assertEqual(sent_props, {"digit_light": False})
 
     def test_cloud_error_retries_and_raises(self) -> None:
         mock_cloud = MagicMock()
@@ -116,7 +112,6 @@ class CarrierACClientTests(unittest.TestCase):
             device_id="dev123",
             access_id="id",
             access_secret="sec",
-            transport="cloud",
             cloud_client=mock_cloud,
         )
         with self.assertRaises(CarrierACError):
@@ -132,17 +127,14 @@ class CarrierACClientTests(unittest.TestCase):
         self.assertFalse(args.digit_light)
         self.assertIsNone(args.xled)
         self.assertEqual(args.delay, 16.0)
-        self.assertEqual(resolve_common_flags(args), ("cloud", False))
+        self.assertFalse(args.json)
 
         args_delay = parser.parse_args(["on", "--delay", "7.5", "--no-led"])
         self.assertEqual(args_delay.delay, 7.5)
         self.assertFalse(args_delay.digit_light)
 
-        args2 = parser.parse_args(["status", "--via", "local", "--json"])
-        self.assertEqual(resolve_common_flags(args2), ("local", True))
-
-        args3 = parser.parse_args(["--via", "local", "status"])
-        self.assertEqual(resolve_common_flags(args3), ("local", False))
+        args2 = parser.parse_args(["status", "--json"])
+        self.assertTrue(args2.json)
 
 
 if __name__ == "__main__":

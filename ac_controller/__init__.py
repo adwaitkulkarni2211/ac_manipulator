@@ -1,6 +1,6 @@
-"""Carrier Wi-Fi AC controller package powered by Tuya Cloud v2.0 and Local LAN."""
+"""Carrier Wi-Fi AC controller package powered by Tuya Cloud v1.0/v2.0."""
 
-from .client import ACState, CarrierAC, CarrierACError, TransportMode
+from .client import ACState, CarrierAC, CarrierACError
 from .dps import DP_BY_CODE, DP_BY_ID, DPSpec
 
 __all__ = [
@@ -10,5 +10,4 @@ __all__ = [
     "DP_BY_CODE",
     "DP_BY_ID",
     "DPSpec",
-    "TransportMode",
 ]

@@ -1,120 +1,208 @@
-# Architecture
+# How This Repo Works (`ac_controller`)
 
-> **Maintenance Rule:** Keep this file updated whenever anything changes in the repository (new modules, Data Points, CLI flags, transport behavior, tests, or dependencies).
+This repository lets you read and control a **Carrier Wi-Fi-CMI** air conditioner from your terminal or Python scripts over the internet via **Tuya Cloud** (so it works from anywhere, including cloud runners/schedulers).
 
-## Overview
+> If you are opening this repo for the first time, this is the only doc you need. (For the raw reverse-engineering notes behind *why* the hardware behaves like this, see [lessons-learned.md](lessons-learned.md).)
 
-`ac_controller` is a Python package and CLI that controls a **Carrier Wi-Fi-CMI** air conditioner (Tuya OEM product `ce7qqw1tuudhos3q`, category `kt`). It abstracts the AC's 31 hardware Data Points (DPs) behind a unified API supporting two transports:
+---
 
-- **Cloud (`--via cloud`, default):** Tuya IoT Cloud OpenAPI (`tinytuya.Cloud`) using a hybrid v1.0 + v2.0 routing path. Works from anywhere (including CI/cloud runners).
-- **Local LAN (`--via local`):** Direct encrypted LAN communication over Tuya protocol `v3.4` (`tinytuya.Device`), with optional UDP discovery and cloud `local_key` fallback.
-- **Auto (`--via auto`):** Uses Local LAN when `TUYA_LOCAL_IP` and either `TUYA_LOCAL_KEY` or cloud credentials are present; otherwise falls back to Cloud.
+## 1. The Big Picture
 
-## Repository Layout
+Under the hood, the Carrier Wi-Fi-CMI AC runs on **Tuya** hardware. Instead of talking in English ("set temp to 24"), the AC exposes 31 numbered settings called **Data Points (DPs)**—like DP `1` for power, DP `2` for target temperature, and DP `113` for the front LED display.
+
+This codebase wraps those 31 raw Data Points in three layers:
 
 ```text
-.
-├── ac_controller/
-│   ├── __init__.py          # Public package exports
-│   ├── dps.py               # Hardware Data Point (DP) schema, aliases, coercion
-│   ├── client.py            # CarrierAC client, ACState snapshot, Cloud/LAN routing
-│   └── cli.py               # Argparse CLI entry point (`python -m ac_controller.cli`)
-├── tests/
-│   └── test_client.py       # Unit tests (mocked Cloud/LAN clients, DP schema, CLI)
-├── recon/                   # Protocol discovery & Tuya diagnostic scripts
-│   ├── discover_ac.py       # LAN port scan (6444/6668), Midea & Tuya UDP probes, ARP
-│   ├── iphone_mitm_logger.py# mitmproxy addon used to identify CMI cloud hosts
-│   ├── inspect_capture.py   # Pretty-printer/filter for mitm_traffic.jsonl
-│   ├── extract_tuya_bmp.py  # Pure-Python key extractor for APK assets/t_s.bmp
-│   ├── tuya_cloud_probe.py  # Queries Cloud v1.0 devices, functions, dps, status
-│   ├── probe_all_dps.py     # Queries Cloud v2.0 thing model, shadow props, LAN status
-│   └── captures/            # Gitignored raw recon artifacts (APK, logs, JSON dumps)
-├── .env.example             # Template for Tuya Cloud & Local LAN env vars
-├── .gitignore               # Excludes .env, .venv, recon/captures/, raw dumps
-├── requirements.txt         # Runtime & recon dependencies
-├── architecture.md          # Codebase architecture (this file)
-├── lessons-learned.md       # Hardware quirks & reverse-engineering findings
-└── user-guide.md            # Setup instructions and CLI/Python usage guide
+  You (Terminal or Python)
+           │
+           ▼
+   ac_controller/cli.py        ◄── Parses your terminal command (`on`, `off`, `set`, `status`)
+           │
+           ▼
+   ac_controller/client.py     ◄── Talks to Tuya Cloud, handles retries & hardware delays
+           │
+           ├──► ac_controller/dps.py   ◄── Translates friendly names (`temp`) -> DP rules & checks types
+           │
+           ▼
+   Tuya Cloud OpenAPI (v1.0 + v2.0)
 ```
 
-## Module Details
+---
 
-### 1. Public Exports (`ac_controller/__init__.py`)
+## 2. Walkthrough: What Happens When You Run a Command
 
-Re-exports the primary symbols:
-- `ACState`, `CarrierAC`, `CarrierACError`, `TransportMode` (from `client.py`)
-- `DP_BY_CODE`, `DP_BY_ID`, `DPSpec` (from `dps.py`)
+Suppose you run:
+
+```powershell
+.\.venv\Scripts\python.exe -m ac_controller.cli on --temp 25 --louver-steps 1
+```
+
+Here is the exact journey that command takes through the code:
+
+### Step 1: Parsing the Command (`ac_controller/cli.py`)
+1. Python runs `main()` in `ac_controller/cli.py`.
+2. `build_parser()` sets up the subcommands (`status`, `list-dps`, `on`, `off`, `step`, `set`), each inheriting `--json` from a shared `sub_common` parent parser.
+3. If you ran `list-dps`, it prints the 31 DPs from `dps.py` and exits right away without making any network calls.
+4. For any real AC command, `cli.py` creates a `CarrierAC()` instance and calls the matching method (here, `ac.turn_on(...)`).
+
+### Step 2: Lazy Configuration (`ac_controller/client.py`)
+`CarrierAC.__init__()` calls `load_dotenv()` to load your `.env` file and stores your device ID and Tuya Cloud keys. It **does not** connect to anything yet—the `tinytuya.Cloud` client is created lazily in `_get_cloud()` the first time you read or send a command.
+- It also accepts a `cloud_client` argument so unit tests can pass a fake object without touching the real AC.
+
+### Step 3: Validating & Translating Names (`ac_controller/dps.py`)
+Before *any* command goes over the network, `client.py` sends every key/value pair through `dps.py`:
+
+1. **`resolve_dp_code(name)`** lets you use friendly aliases instead of remembering internal Tuya names (for example, `temp` -> `temp_set`, `fan` -> `windspeed`, `led` -> `digit_light`, `switch`/`power` -> `Power`, `vertical_swing` -> `vertical_shake`).
+2. **`DPSpec.coerce(value)`** enforces the hardware rules for that DP:
+   - Blocks writes to read-only DPs like `environment_temp` (room temp) or `power_consumption`.
+   - Normalizes booleans (`"true"`, `"on"`, `"yes"`, `1` -> `True`).
+   - Checks temperature bounds (`16`–`31` °C) and enum strings (e.g., `windspeed` must be `"1"`–`"4"`).
+   - Raises a clear `ValueError` immediately if something is out of range, instead of letting the AC silently ignore it.
+
+> Want to see all 31 Data Points without reading `dps.py`? Run `python -m ac_controller.cli list-dps`.
+
+### Step 4: Reading vs. Sending (Why Cloud Is Split in Two)
+
+#### When you read state (`ac.get_status()`):
+It makes **two** Tuya Cloud API calls:
+1. `GET /v1.0/devices/{id}` just to check whether the AC is `online`.
+2. `GET /v2.0/cloud/thing/{id}/shadow/properties` to fetch all 31 DPs. *(Why v2.0? Tuya's older v1.0 status endpoint hides 26 of the 31 features and only shows basic power/temp/mode/fan.)*
+
+Then `ACState.from_properties()` cleans up hardware quirks (dividing raw `power_consumption` by `100.0` to give kWh, and turning `"1"`/`"0"` swing strings into booleans) and returns an immutable (`@dataclass(frozen=True)`) `ACState` object so a status snapshot can't be accidentally modified after it's captured.
+
+#### When you send changes (`ac.set_properties()`):
+`set_properties()` wraps `_send_cloud()` in a retry loop (default: 3 attempts with exponential backoff) and raises `CarrierACError` if all retries fail.
+
+`_send_cloud()` splits your update across **two different Tuya Cloud endpoints** because Tuya separates standard controls from custom Thing Model controls:
+1. **Core 4 controls** (`Power`—renamed to `switch` for v1.0—plus `temp_set`, `mode`, `windspeed`) go to `cloud.sendcommand()` (`/v1.0/iot-03/devices/{id}/commands`).
+2. **Everything else** (`digit_light`, `step`, `eco`, `flexicool`, timers, etc.) goes to `POST /v2.0/cloud/thing/{id}/shadow/properties/issue`, with `"properties"` serialized as a **compact JSON string** (that specific Tuya endpoint rejects a nested JSON object).
+
+### Step 5: Hardware Delays & Quirks (`turn_on`, `turn_off`, `step_louver`)
+Because our example command was `on --temp 25 --louver-steps 1`, `turn_on()` doesn't just send one command and exit—it orchestrates a timed sequence:
+
+1. **Power + settings first:** Sends `Power=True` and `temp_set=25` together via `set_state()`.
+2. **Wait 16 seconds (`post_on_delay_s=16.0`):** On every power transition (`OFF -> ON` or `ON -> OFF`), the AC's microcontroller resets `digit_light` back to `True` and displays `"CL"` on the indoor panel for ~15 seconds. If you send `digit_light=False` immediately, the startup routine overwrites it. Waiting 16s lets `"CL"` finish, then `turn_on()` sends `digit_light=False` (default `--no-led`) to turn off both the temperature digits and the Wi-Fi indicator LED.
+   - *Why `xled` is `None` by default:* Sending `xled` caused extra beeps on this unit with no visible LED change, so `turn_on()` omits it unless you explicitly pass `--xled` / `--no-xled`.
+3. **Wait 0.7s, then step the louver:** This AC doesn't have an "angle = 1..5" setting. Instead, it has a pulse DP (`step=True`) that nudges the vent blade one notch each time you trigger it. `step_louver()` pulses `step=True` with a `0.7s` pause between pulses so each step registers cleanly.
+
+Similarly, `turn_off()` sends `Power=False`, waits **2 seconds** (`post_off_delay_s=2.0`), and re-sends `digit_light=False` so the Wi-Fi indicator LED doesn't stay glowing in standby.
 
 ---
 
-### 2. Hardware Data Point Schema (`ac_controller/dps.py`)
+## 3. Hardware Beep Rules (Good to Know Before Automating)
 
-Defines the validated contract between caller inputs and raw Tuya DPs:
+This Carrier model has **no buzzer-mute DP** (`mute=True` only switches the fan to ultra-quiet mode). Instead, whether the AC beeps depends on `digit_light`:
 
-- **`DPSpec` (frozen dataclass):** Stores `dp_id`, `code`, `dp_type` (`"bool"`, `"value"`, `"enum"`, `"bitmap"`), `writable`, `description`, `min_val`, `max_val`, `choices`, and `scale`.
-  - `coerce(raw)` enforces writability (`ValueError` on read-only DPs), normalizes booleans (`True`/`False`, `0`/`1`, `"true"`/`"false"`, `"yes"`/`"no"`, `"on"`/`"off"`), rounds numeric `"value"` inputs and checks `min_val`/`max_val`, and validates `"enum"` strings against `choices`.
-- **`DP_SPECS` (31 DPs total):**
-  - **Standard DPs:** `1` (`Power`, bool), `2` (`temp_set`, 16–31), `4` (`mode`: `auto|cold|hot|wet|wind`), `5` (`windspeed`: `1|2|3|4`), `20` (`Fault`, RO bitmap).
-  - **Extended CMI DPs (`101`–`126`):** `101` `temp_unit`, `102` `clear_power_consum`, `103` `turbo`, `104` `eco`, `105` `children_clock`, `106` `sleep`, `107` `health`, `108` `mute`, `109` `environment_temp` (RO, -40..100), `110` `count_on` (0..1440 min), `111` `type` (RO, `1|2`), `112` `power_consumption` (RO, `scale=2` -> kWh), `113` `digit_light`, `114` `vertical_shake` (`0|1`), `115` `horizontal_shake` (`0|1`), `116` `mildew_prevent`, `117` `ele_heat`, `118` `auto_clean`, `119` `count_off` (0..1440 min), `120` `Fault2` (RO bitmap), `121` `flexicool` (`FC0..FC5`), `122` `followme`, `123` `selfclean`, `124` `step`, `125` `xled`, `126` `plasma`.
-- **Lookups & Aliases:**
-  - `DP_BY_CODE` (`dict[str, DPSpec]`) and `DP_BY_ID` (`dict[int, DPSpec]`).
-  - `CODE_ALIASES`: maps friendly names (`switch`/`power` -> `Power`, `temp` -> `temp_set`, `fan` -> `windspeed`, `led`/`display` -> `digit_light`, `vertical_swing` -> `vertical_shake`, `horizontal_swing` -> `horizontal_shake`).
-  - `resolve_dp_code(name)`: checks `CODE_ALIASES`, exact canonical names, and case-insensitive matches.
+- **Always beeps (cannot be silenced over Wi-Fi):**
+  - Turning power **ON** or **OFF** (`on`, `off`, `Power=true/false`) triggers a power beep and resets `digit_light=True`.
+  - Sending `digit_light=False` (`led=false`) to turn the display/Wi-Fi LED off beeps once.
+  - Because `on` (default `--no-led`) and `off` (default `--keep-leds-off`) each toggle `Power` and then send `digit_light=False`, they normally beep **twice**.
+- **Completely silent (`0` beeps):**
+  - Once `DigitLED` is already `False` (`status` shows `DigitLED=False`), **do not** include `led=false` again. Changing temperature (`set temp=26`), fan speed (`set fan=2`), moving the louver (`step --count 1`), or setting hardware timers (`count_on` / `count_off`) makes **zero sound**.
 
 ---
 
-### 3. Controller & Transport Routing (`ac_controller/client.py`)
+## 4. Setup & Daily Usage
 
-- **`CarrierACError(RuntimeError)`:** Unified exception raised for missing credentials, failed API/LAN calls, or exhausted retries.
-- **`ACState` (frozen dataclass):** Normalized snapshot returned by `get_status()`.
-  - `from_properties(props, online=...)` converts `power_consumption` (`raw / 100.0`, rounded to 2 decimals) into `power_consumption_kwh`, converts `"1"`/`"0"` swing enums into `vertical_swing`/`horizontal_swing` booleans, and retains the full `raw_properties` map.
-- **`CarrierAC`:**
-  - **Configuration (`__init__`):** Loads `.env` via `python-dotenv`, reads explicit kwargs with environment variable fallbacks (`TUYA_DEVICE_ID`, `TUYA_REGION` default `"in"`, `TUYA_ACCESS_ID`, `TUYA_ACCESS_SECRET`, `TUYA_LOCAL_IP`, `TUYA_LOCAL_KEY`, `TUYA_LOCAL_VERSION` default `3.4`), and accepts injected `cloud_client` / `local_device` mocks for testing.
-  - **Lazy Connections:**
-    - `_get_cloud()` creates a `tinytuya.Cloud` client and raises on `cloud.error`.
-    - `_get_local()` optionally scans the LAN (`tinytuya.deviceScan`) when `TUYA_LOCAL_IP` is unset, optionally fetches the local key from `cloud.getdevices()` when `TUYA_LOCAL_KEY` is unset, and initializes a `tinytuya.Device(..., version=self.local_version)` with a 5s socket timeout.
-  - **Status Reads (`get_status()`):**
-    - `_get_cloud_status()`: calls `GET /v1.0/devices/{device_id}` for `online` status and `GET /v2.0/cloud/thing/{device_id}/shadow/properties` for all 31 DP values.
-    - `_get_local_status()`: calls `dev.status()` and maps stringified DP IDs through `DP_BY_ID`.
-  - **Command Execution (`set_properties(properties, retries=3, backoff_s=1.0)`):**
-    - Validates/coerces all keys through `resolve_dp_code` and `DPSpec.coerce`.
-    - Retries transient failures with exponential backoff (`backoff_s * 2 ** (attempt - 1)`).
-    - `_send_cloud(validated)` splits updates into two API calls because Tuya separates standard instructions from custom Thing Model properties:
-      1. Keys in `V1_STANDARD_CODES` (`Power`->`switch`, `temp_set`, `mode`, `windspeed`) go to `cloud.sendcommand(device_id, {"commands": ...})` (`/v1.0/iot-03/devices/{id}/commands`).
-      2. All remaining keys go to `POST /v2.0/cloud/thing/{device_id}/shadow/properties/issue` with `"properties"` serialized as a compact JSON string.
-    - `_send_local(validated)` maps each code to `str(DP_BY_CODE[code].dp_id)` and calls `dev.set_multiple_values(dp_payload)`.
-  - **High-Level Operations:**
-    - `set_state(...)`: Keyword-only helper building an atomic DP payload.
-    - `step_louver(steps=1, delay_s=0.7)`: Sends `{"step": True}` `steps` times with `delay_s` between pulses.
-    - `turn_on(..., digit_light=False, xled=None, louver_steps=0, post_on_delay_s=16.0)`: Sends power + climate settings first, sleeps `post_on_delay_s` so firmware power-on initialization (including the 15s `"CL"` startup display) finishes, sends `digit_light`/`xled` follow-up (preventing firmware reset from leaving LEDs on), then waits `0.7s` and runs `step_louver()` if `louver_steps > 0`.
-    - `turn_off(keep_leds_off=True, post_off_delay_s=2.0)`: Sends `Power=False`, sleeps `post_off_delay_s`, and re-sends `{"digit_light": False}` in standby to turn off the Wi-Fi indicator LED.
+### Prerequisites & Installation
+- Python 3.10+
+- AC paired in the **Smart Life** mobile app and linked to a **Tuya IoT Platform** Cloud Project (`https://iot.tuya.com` -> Cloud -> Development).
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+```
+
+Fill in `.env`:
+
+| Variable | Needed For | What It Is |
+| :--- | :--- | :--- |
+| `TUYA_REGION` | Cloud | Tuya data center (`in`, `us`, `eu`, etc.). Default: `in`. |
+| `TUYA_ACCESS_ID` | Cloud | Client ID / Access ID from your Tuya Cloud project. |
+| `TUYA_ACCESS_SECRET` | Cloud | Client Secret / Access Secret from your Tuya Cloud project. |
+| `TUYA_DEVICE_ID` | Cloud & Recon | Your AC's Tuya Device ID. |
+| `TUYA_LOCAL_IP` | Recon only (`probe_all_dps.py`) | Optional AC LAN IP for local diagnostic probing. |
+
+### Run the Offline Tests
+`tests/test_client.py` mocks `tinytuya.Cloud`, so you can verify everything without touching your AC:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+### CLI Cheat Sheet
+
+Common flag accepted after any subcommand:
+- `--json` (prints raw JSON instead of summary text)
+
+```powershell
+# Read current AC state (or see all 31 DPs)
+.\.venv\Scripts\python.exe -m ac_controller.cli status
+.\.venv\Scripts\python.exe -m ac_controller.cli status --json
+.\.venv\Scripts\python.exe -m ac_controller.cli list-dps
+
+# Turn ON at 25°C, keep LEDs off after 16s startup (default), step louver once
+.\.venv\Scripts\python.exe -m ac_controller.cli on --temp 25 --louver-steps 1
+
+# Turn ON with full options and LEDs kept on
+.\.venv\Scripts\python.exe -m ac_controller.cli on --temp 24 --mode cold --fan 3 --mute --led
+
+# Turn OFF and blank the standby Wi-Fi LED after 2s (default)
+.\.venv\Scripts\python.exe -m ac_controller.cli off
+# Turn OFF with 1 beep (leaves standby Wi-Fi LED on)
+.\.venv\Scripts\python.exe -m ac_controller.cli off --no-keep-leds-off
+
+# Move louver without changing anything else
+.\.venv\Scripts\python.exe -m ac_controller.cli step --count 2
+
+# Set any writable DP or alias directly (silent when DigitLED is already False)
+.\.venv\Scripts\python.exe -m ac_controller.cli set temp=26 fan=2
+.\.venv\Scripts\python.exe -m ac_controller.cli set eco=true flexicool=FC2 count_off=60
+.\.venv\Scripts\python.exe -m ac_controller.cli set led=false
+```
+
+**Common `on` flags:** `--temp <16-31>`, `--mode {auto,cold,hot,wet,wind}`, `--fan {1,2,3,4}` (`1`=low, `2`=med, `3`=high, `4`=auto), `--louver-steps <N>`, `--led` / `--no-led` (default `--no-led`), `--xled` / `--no-xled` (default omitted), `--mute` / `--no-mute`, `--delay <seconds>` (default `16.0`).
+
+**Common `off` flags:** `--keep-leds-off` / `--no-keep-leds-off` (default `--keep-leds-off`), `--delay <seconds>` (default `2.0`).
+
+### Using `CarrierAC` in Python
+
+`ac_controller/__init__.py` re-exports `CarrierAC`, `ACState`, `CarrierACError`, `DPSpec`, `DP_BY_CODE`, and `DP_BY_ID`:
+
+```python
+from ac_controller import CarrierAC
+
+ac = CarrierAC()  # reads .env automatically
+
+state = ac.get_status()
+print(state.power, state.temp_set, state.temp_current)
+
+# Power on (beeps), blank LEDs after 16s (beeps), then step louver silently
+ac.turn_on(temp_c=25, mode="cold", fan_speed="4", digit_light=False, louver_steps=1)
+
+# Silent updates while DigitLED=False
+ac.set_state(temp_c=26, fan_speed="2")
+ac.step_louver(1)
+
+# Power off and blank standby Wi-Fi LED
+ac.turn_off(keep_leds_off=True)
+```
 
 ---
 
-### 4. Command-Line Interface (`ac_controller/cli.py`)
+## 5. What the `recon/` Folder Is
 
-- Built with `argparse` using shared parent parsers (`sub_common` + top-level `_add_common_flags`) so `--via {cloud,local,auto}` and `--json` work either before or after the subcommand (`resolve_common_flags()`).
-- Subcommands: `status`, `list-dps`, `on` (supports `--temp`, `--mode`, `--fan`, `--louver-steps`, `--led/--no-led`, `--xled/--no-xled`, `--mute/--no-mute`, `--delay`), `off` (supports `--keep-leds-off/--no-keep-leds-off`, `--delay`), `step` (`--count`), and `set` (`key=value ...`).
-- Returns exit code `0` on success (`raise SystemExit(main(sys.argv[1:]))`).
+The `recon/` directory contains the one-off diagnostic and reverse-engineering scripts used to figure out that this AC uses Tuya instead of Midea (`discover_ac.py`, `iphone_mitm_logger.py`, `inspect_capture.py`, `extract_tuya_bmp.py`) and to inspect its Cloud/LAN payloads.
 
----
+Most of them are historical, except two that remain useful if your AC's IP, `local_key`, or DP schema ever changes:
 
-### 5. Recon Scripts (`recon/`) & Tests (`tests/`)
+```powershell
+# Re-read full Cloud v2.0 Thing Model + current properties + LAN status
+.\.venv\Scripts\python.exe recon\probe_all_dps.py
 
-| File | Purpose |
-| :--- | :--- |
-| `recon/discover_ac.py` | Phase 1 async LAN probe: TCP port scan (`6444` Midea, `6668` Tuya), `msmart-ng` & `midea-local` discovery, Tuya UDP `6666/6667` listener, and Windows `arp -a` dump. |
-| `recon/iphone_mitm_logger.py` | `mitmproxy` addon filtering OS noise and logging HTTP/HTTPS requests plus TLS handshake failures (`tls_failed_client`). |
-| `recon/inspect_capture.py` | Reads `recon/captures/mitm_traffic.jsonl` and prints non-noise entries. |
-| `recon/extract_tuya_bmp.py` | Ports Tuya's `read_keys.c` polynomial solver to extract OEM `app_key` values from Android `assets/t_s.bmp`. |
-| `recon/tuya_cloud_probe.py` | Queries `tinytuya.Cloud` device list, v1.0 functions, DPS spec, and status. |
-| `recon/probe_all_dps.py` | Queries Cloud v2.0 `shadow/properties`, `model`, v1.0 device info, and Local LAN `status()`. |
-| `tests/test_client.py` | 6 unit tests covering DP coercion/aliases/errors, mocked Cloud v1.0+v2.0 routing, mocked Local LAN `status`/`turn_off`, retry failures, and CLI flag resolution. |
+# Check basic Tuya Cloud v1.0 device list, functions, and local key
+.\.venv\Scripts\python.exe recon\tuya_cloud_probe.py
+```
 
-## Dependencies (`requirements.txt`)
-
-- `tinytuya>=1.15.0` — Tuya Cloud API signing/requests and Local LAN v3.4 encryption.
-- `python-dotenv>=1.0.1` — `.env` credential loading.
-- `pycryptodome>=3.20.0` — AES/crypto dependency used by Tuya LAN protocol.
-- `httpx>=0.27.0` — HTTP client dependency from recon/tooling.
-- `tuya-mobile>=1.2.0` — Tuya mobile recon dependency.
+Raw outputs and APK/MITM captures live in `recon/captures/` (which is `.gitignore`d because it contains secrets like `local_key` and `device_id`).

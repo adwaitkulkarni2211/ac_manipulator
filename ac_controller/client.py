@@ -1,4 +1,4 @@
-"""Unified CarrierAC client supporting Tuya Cloud v2.0 and Local LAN v3.4."""
+"""CarrierAC client powered by Tuya Cloud OpenAPI (v1.0 + v2.0)."""
 
 from __future__ import annotations
 
@@ -6,14 +6,12 @@ import json
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 from dotenv import load_dotenv
 import tinytuya
 
-from .dps import DP_BY_CODE, DP_BY_ID, resolve_dp_code
-
-TransportMode = Literal["cloud", "local", "auto"]
+from .dps import resolve_dp_code
 
 # Mapping from canonical Thing-Model codes to Tuya v1.0 Standard Instruction codes.
 V1_STANDARD_CODES: dict[str, str] = {
@@ -25,7 +23,7 @@ V1_STANDARD_CODES: dict[str, str] = {
 
 
 class CarrierACError(RuntimeError):
-    """Raised when a Tuya Cloud or Local LAN AC operation fails."""
+    """Raised when a Tuya Cloud AC operation fails."""
 
 
 @dataclass(frozen=True)
@@ -83,7 +81,7 @@ class ACState:
 
 
 class CarrierAC:
-    """High-level controller for the Carrier Wi-Fi AC via Tuya Cloud v2.0 or Local LAN."""
+    """High-level controller for the Carrier Wi-Fi AC via Tuya Cloud v1.0/v2.0."""
 
     def __init__(
         self,
@@ -92,25 +90,15 @@ class CarrierAC:
         region: str | None = None,
         access_id: str | None = None,
         access_secret: str | None = None,
-        local_ip: str | None = None,
-        local_key: str | None = None,
-        local_version: float = 3.4,
-        transport: TransportMode = "cloud",
         cloud_client: Any = None,
-        local_device: Any = None,
     ) -> None:
         load_dotenv()
         self.device_id = (device_id or os.getenv("TUYA_DEVICE_ID", "")).strip()
         self.region = (region or os.getenv("TUYA_REGION", "in")).strip()
         self.access_id = (access_id or os.getenv("TUYA_ACCESS_ID", "")).strip()
         self.access_secret = (access_secret or os.getenv("TUYA_ACCESS_SECRET", "")).strip()
-        self.local_ip = (local_ip or os.getenv("TUYA_LOCAL_IP", "")).strip()
-        self.local_key = (local_key or os.getenv("TUYA_LOCAL_KEY", "")).strip()
-        self.local_version = float(os.getenv("TUYA_LOCAL_VERSION", str(local_version)))
-        self.transport: TransportMode = transport
 
         self._cloud = cloud_client
-        self._local = local_device
 
         if not self.device_id:
             raise CarrierACError("TUYA_DEVICE_ID is required.")
@@ -133,51 +121,8 @@ class CarrierAC:
         self._cloud = cloud
         return cloud
 
-    def _get_local(self) -> Any:
-        if self._local is not None:
-            return self._local
-        if not self.local_ip:
-            scanned = tinytuya.deviceScan(verbose=False, maxretry=5)
-            for ip, info in scanned.items():
-                if info.get("gwId") == self.device_id or info.get("id") == self.device_id:
-                    self.local_ip = ip
-                    break
-        if not self.local_key and self.access_id and self.access_secret:
-            cloud = self._get_cloud()
-            devices = cloud.getdevices(verbose=False)
-            for dev in devices:
-                if dev.get("id") == self.device_id and dev.get("key"):
-                    self.local_key = dev["key"]
-                    break
-        if not self.local_ip or not self.local_key:
-            raise CarrierACError(
-                "TUYA_LOCAL_IP and TUYA_LOCAL_KEY (or cloud credentials to fetch key) "
-                "are required for local transport."
-            )
-        dev = tinytuya.Device(
-            self.device_id,
-            self.local_ip,
-            self.local_key,
-            version=self.local_version,
-        )
-        dev.set_socketTimeout(5)
-        self._local = dev
-        return dev
-
-    def _use_local(self) -> bool:
-        if self.transport == "local":
-            return True
-        if self.transport == "cloud":
-            return False
-        return bool(self.local_ip and (self.local_key or (self.access_id and self.access_secret)))
-
     def get_status(self) -> ACState:
         """Read the current state of all AC properties."""
-        if self._use_local():
-            return self._get_local_status()
-        return self._get_cloud_status()
-
-    def _get_cloud_status(self) -> ACState:
         cloud = self._get_cloud()
         info = cloud.cloudrequest(f"/v1.0/devices/{self.device_id}")
         online = info.get("result", {}).get("online") if isinstance(info, dict) and info.get("success") else None
@@ -187,18 +132,6 @@ class CarrierAC:
         props_list = resp.get("result", {}).get("properties", [])
         mapped = {item["code"]: item.get("value") for item in props_list if "code" in item}
         return ACState.from_properties(mapped, online=online)
-
-    def _get_local_status(self) -> ACState:
-        dev = self._get_local()
-        resp = dev.status()
-        if not resp or "dps" not in resp:
-            raise CarrierACError(f"Failed to read local Tuya status: {resp}")
-        mapped: dict[str, Any] = {}
-        for raw_id, val in resp["dps"].items():
-            spec = DP_BY_ID.get(int(raw_id))
-            if spec:
-                mapped[spec.code] = val
-        return ACState.from_properties(mapped, online=True)
 
     def set_properties(
         self,
@@ -219,8 +152,6 @@ class CarrierAC:
         last_err: Exception | None = None
         for attempt in range(1, retries + 1):
             try:
-                if self._use_local():
-                    return self._send_local(validated)
                 return self._send_cloud(validated)
             except Exception as exc:
                 last_err = exc
@@ -259,14 +190,6 @@ class CarrierAC:
             responses["v2"] = resp_v2
 
         return responses
-
-    def _send_local(self, validated: dict[str, Any]) -> dict[str, Any]:
-        dev = self._get_local()
-        dp_payload = {str(DP_BY_CODE[code].dp_id): val for code, val in validated.items()}
-        resp = dev.set_multiple_values(dp_payload)
-        if isinstance(resp, dict) and resp.get("Error"):
-            raise CarrierACError(f"Local Tuya command failed: {resp}")
-        return resp if isinstance(resp, dict) else {"result": resp}
 
     def set_state(
         self,

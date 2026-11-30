@@ -8,7 +8,7 @@ import sys
 from dataclasses import asdict
 from typing import Any
 
-from .client import CarrierAC, TransportMode
+from .client import CarrierAC
 from .dps import DP_SPECS
 
 
@@ -22,30 +22,15 @@ def _parse_kv_pairs(pairs: list[str]) -> dict[str, Any]:
     return out
 
 
-def _add_common_flags(p: argparse.ArgumentParser, prefix: str) -> None:
-    p.add_argument(
-        "--via",
-        dest=f"{prefix}_via",
-        choices=("cloud", "local", "auto"),
-        default=None,
-        help="Transport path (default: cloud, matching GitHub Actions).",
-    )
-    p.add_argument(
+def build_parser() -> argparse.ArgumentParser:
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument(
         "--json",
-        dest=f"{prefix}_json",
         action="store_true",
-        default=False,
         help="Output JSON.",
     )
 
-
-def build_parser() -> argparse.ArgumentParser:
-    sub_common = argparse.ArgumentParser(add_help=False)
-    _add_common_flags(sub_common, "sub")
-
-    parser = argparse.ArgumentParser(description="Control Carrier CMI AC via Tuya Cloud/LAN.")
-    _add_common_flags(parser, "top")
-
+    parser = argparse.ArgumentParser(description="Control Carrier CMI AC via Tuya Cloud.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status", parents=[sub_common], help="Read current AC state.")
@@ -102,17 +87,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def resolve_common_flags(args: argparse.Namespace) -> tuple[TransportMode, bool]:
-    """Merge top-level and subcommand --via / --json flags."""
-    via: TransportMode = getattr(args, "sub_via", None) or getattr(args, "top_via", None) or "cloud"
-    as_json = bool(getattr(args, "sub_json", False) or getattr(args, "top_json", False))
-    return via, as_json
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    via, as_json = resolve_common_flags(args)
 
     if args.command == "list-dps":
         rows = [
@@ -128,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
             }
             for s in DP_SPECS
         ]
-        if as_json:
+        if args.json:
             print(json.dumps(rows, indent=2))
         else:
             for r in rows:
@@ -137,11 +114,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{r['id']:>3} [{rw}] {r['code']:<20} ({r['type']:<6}) {extra} - {r['description']}")
         return 0
 
-    ac = CarrierAC(transport=via)
+    ac = CarrierAC()
 
     if args.command == "status":
         state = ac.get_status()
-        if as_json:
+        if args.json:
             print(json.dumps(asdict(state), indent=2))
         else:
             print(
@@ -164,23 +141,23 @@ def main(argv: list[str] | None = None) -> int:
             louver_steps=args.louver_steps,
             post_on_delay_s=args.delay,
         )
-        print(json.dumps(res, indent=2) if as_json else "AC turned ON.")
+        print(json.dumps(res, indent=2) if args.json else "AC turned ON.")
         return 0
 
     if args.command == "off":
         res = ac.turn_off(keep_leds_off=args.keep_leds_off, post_off_delay_s=args.delay)
-        print(json.dumps(res, indent=2) if as_json else "AC turned OFF.")
+        print(json.dumps(res, indent=2) if args.json else "AC turned OFF.")
         return 0
 
     if args.command == "step":
         ac.step_louver(steps=args.count)
-        print(json.dumps({"steps": args.count}) if as_json else f"Stepped louver {args.count}x.")
+        print(json.dumps({"steps": args.count}) if args.json else f"Stepped louver {args.count}x.")
         return 0
 
     if args.command == "set":
         props = _parse_kv_pairs(args.items)
         res = ac.set_properties(props)
-        print(json.dumps(res, indent=2) if as_json else f"Updated {list(props.keys())}.")
+        print(json.dumps(res, indent=2) if args.json else f"Updated {list(props.keys())}.")
         return 0
 
     return 1
