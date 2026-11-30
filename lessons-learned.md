@@ -23,18 +23,18 @@ Key findings from protocol reverse-engineering, Cloud API probing, and live hard
    - Standard v1.0 `getstatus()` / `/v1.0/devices/{id}` only returned **5 basic codes**: `switch`, `temp_set`, `mode`, `windspeed`, and `temp_current`.
    - Querying `/v2.0/cloud/thing/{id}/model` and `/v2.0/cloud/thing/{id}/shadow/properties` (`recon/probe_all_dps.py`) uncovered all **31 hardware Data Points** (`1, 2, 4, 5, 20` plus custom DPs `101–126`), including `digit_light` (113), `step` (124), `vertical_shake` (114), `horizontal_shake` (115), `mute` (108), `flexicool` (121), `power_consumption` (112), `count_on` (110), and `count_off` (119).
 
-4. **Cloud commands require hybrid v1.0 + v2.0 routing:**
-   - Core controls (`Power`, `temp_set`, `mode`, `windspeed`) work via **v1.0** `sendcommand` (where `Power` DP 1 is named `switch`).
-   - Extended controls (`digit_light`, `step`, `flexicool`, `mute`, timers, etc.) must be dispatched via **v2.0** `POST /v2.0/cloud/thing/{id}/shadow/properties/issue`.
+4. **Cloud v2.0 Thing Model endpoints handle everything (`is_online`, status, and all writable DPs):**
+   - `GET /v2.0/cloud/thing/{id}` returns `"is_online"` (replacing `GET /v1.0/devices/{id}`), and `GET /v2.0/cloud/thing/{id}/shadow/properties` returns all 31 DPs.
+   - Live tests confirmed `POST /v2.0/cloud/thing/{id}/shadow/properties/issue` accepts standard controls (`temp_set`, `windspeed`, `mode`; `Power` is also `accessMode: "rw"` in the same service) as well as extended controls (`digit_light`, `step`, `flexicool`, `mute`, timers, etc.)—no v1.0 `sendcommand` split is needed (`tinytuya.Cloud` still uses `/v1.0/token?grant_type=1` internally for OAuth).
    - The v2.0 `shadow/properties/issue` payload requires `"properties"` to be a **JSON-encoded string** (e.g., `'{"digit_light":false}'`), not a nested JSON dict.
 
-5. **Data type and naming mismatches across Tuya schemas:**
+5. **Data type, naming, and range quirks across Tuya schemas:**
    - `Power` (`1`) in v2.0 Thing Model == `switch` in v1.0 commands/status.
    - `environment_temp` (`109`, read-only) in v2.0 == `temp_current` in v1.0 status.
    - `vertical_shake` (`114`) and `horizontal_shake` (`115`) expect **enum strings** `"0"` or `"1"`, not booleans.
    - `windspeed` (`5`) expects string enums `"1"` (low), `"2"` (med), `"3"` (high), `"4"` (auto).
    - `power_consumption` (`112`) is an integer scaled by `10^2` (`scale=2`), so divide by `100.0` to get kWh.
-   - Thing Model `model` metadata listed `temp_set` as `17..30`, while v1.0 `functions`/`mapping` reported `16..31` °C; `dps.py` validates `16..31`.
+   - v1.0 `functions`/`mapping` reported `temp_set` as `16..31` °C, while v2.0 Thing Model reported `17..30` °C. Live tests sending `16` and `31` via **both** v1.0 `sendcommand` and v2.0 `shadow/properties/issue` returned `success: true` while leaving `temp_set` unchanged—confirming the physical unit's actual range is **`17..30` °C**; `dps.py` enforces `17..30`.
 
 ---
 

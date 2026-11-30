@@ -61,7 +61,7 @@ class DPSpec:
 
 DP_SPECS: tuple[DPSpec, ...] = (
     DPSpec(1, "Power", "bool", True, "Main AC power switch"),
-    DPSpec(2, "temp_set", "value", True, "Target temperature (°C)", min_val=16, max_val=31),
+    DPSpec(2, "temp_set", "value", True, "Target temperature (°C)", min_val=17, max_val=30),
     DPSpec(
         4,
         "mode",

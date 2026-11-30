@@ -37,7 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("list-dps", parents=[sub_common], help="List all supported hardware Data Points.")
 
     p_on = sub.add_parser("on", parents=[sub_common], help="Turn the AC ON.")
-    p_on.add_argument("--temp", type=int, help="Target temperature (16-31 C).")
+    p_on.add_argument("--temp", type=int, help="Target temperature (17-30 C).")
     p_on.add_argument("--mode", choices=("auto", "cold", "hot", "wet", "wind"))
     p_on.add_argument("--fan", choices=("1", "2", "3", "4"), help="1=low, 2=med, 3=high, 4=auto")
     p_on.add_argument("--louver-steps", type=int, default=0, help="Pulse louver step N times.")

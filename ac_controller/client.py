@@ -1,4 +1,4 @@
-"""CarrierAC client powered by Tuya Cloud OpenAPI (v1.0 + v2.0)."""
+"""CarrierAC client powered by Tuya Cloud v2.0 OpenAPI."""
 
 from __future__ import annotations
 
@@ -12,14 +12,6 @@ from dotenv import load_dotenv
 import tinytuya
 
 from .dps import DP_BY_CODE
-
-# Mapping from canonical Thing-Model codes to Tuya v1.0 Standard Instruction codes.
-V1_STANDARD_CODES: dict[str, str] = {
-    "Power": "switch",
-    "temp_set": "temp_set",
-    "mode": "mode",
-    "windspeed": "windspeed",
-}
 
 
 class CarrierACError(RuntimeError):
@@ -81,7 +73,7 @@ class ACState:
 
 
 class CarrierAC:
-    """High-level controller for the Carrier Wi-Fi AC via Tuya Cloud v1.0/v2.0."""
+    """High-level controller for the Carrier Wi-Fi AC via Tuya Cloud v2.0."""
 
     def __init__(
         self,
@@ -124,8 +116,8 @@ class CarrierAC:
     def get_status(self) -> ACState:
         """Read the current state of all AC properties."""
         cloud = self._get_cloud()
-        info = cloud.cloudrequest(f"/v1.0/devices/{self.device_id}")
-        online = info.get("result", {}).get("online") if isinstance(info, dict) and info.get("success") else None
+        info = cloud.cloudrequest(f"/v2.0/cloud/thing/{self.device_id}")
+        online = info.get("result", {}).get("is_online") if isinstance(info, dict) and info.get("success") else None
         resp = cloud.cloudrequest(f"/v2.0/cloud/thing/{self.device_id}/shadow/properties")
         if not resp or not resp.get("success"):
             raise CarrierACError(f"Failed to query Tuya Cloud shadow properties: {resp}")
@@ -163,35 +155,14 @@ class CarrierAC:
 
     def _send_cloud(self, validated: dict[str, Any]) -> dict[str, Any]:
         cloud = self._get_cloud()
-        v1_cmds = [
-            {"code": V1_STANDARD_CODES[code], "value": val}
-            for code, val in validated.items()
-            if code in V1_STANDARD_CODES
-        ]
-        v2_props = {
-            code: val
-            for code, val in validated.items()
-            if code not in V1_STANDARD_CODES
-        }
-
-        responses: dict[str, Any] = {}
-        if v1_cmds:
-            resp_v1 = cloud.sendcommand(self.device_id, {"commands": v1_cmds})
-            if not resp_v1 or not resp_v1.get("success") or resp_v1.get("result") is False:
-                raise CarrierACError(f"Tuya Cloud v1.0 command failed: {resp_v1}")
-            responses["v1"] = resp_v1
-
-        if v2_props:
-            resp_v2 = cloud.cloudrequest(
-                f"/v2.0/cloud/thing/{self.device_id}/shadow/properties/issue",
-                action="POST",
-                post={"properties": json.dumps(v2_props, separators=(",", ":"))},
-            )
-            if not resp_v2 or not resp_v2.get("success"):
-                raise CarrierACError(f"Tuya Cloud v2.0 command failed: {resp_v2}")
-            responses["v2"] = resp_v2
-
-        return responses
+        resp = cloud.cloudrequest(
+            f"/v2.0/cloud/thing/{self.device_id}/shadow/properties/issue",
+            action="POST",
+            post={"properties": json.dumps(validated, separators=(",", ":"))},
+        )
+        if not resp or not resp.get("success"):
+            raise CarrierACError(f"Tuya Cloud v2.0 command failed: {resp}")
+        return resp
 
     def set_state(
         self,

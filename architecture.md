@@ -24,7 +24,7 @@ This codebase wraps those 31 raw Data Points in three layers:
            ├──► ac_controller/dps.py   ◄── Holds the 31 DP specs & validates types/bounds
            │
            ▼
-   Tuya Cloud OpenAPI (v1.0 + v2.0)
+   Tuya Cloud OpenAPI (v2.0)
 ```
 
 ---
@@ -56,16 +56,16 @@ Before *any* command goes over the network, `client.py` validates every key/valu
 2. **`DPSpec.coerce(value)`** enforces the hardware rules for that DP:
    - Blocks writes to read-only DPs like `environment_temp` (room temp) or `power_consumption`.
    - Parses CLI string inputs (`"true"`/`"false"` -> `bool`, `"24"` -> `int`) without fuzzy coercion.
-   - Checks temperature bounds (`16`–`31` °C) and enum strings (e.g., `windspeed` must be `"1"`–`"4"`).
+   - Checks temperature bounds (`17`–`30` °C) and enum strings (e.g., `windspeed` must be `"1"`–`"4"`).
    - Raises a clear `ValueError` immediately if something is out of range, instead of letting the AC silently ignore it.
 
 > Want to see all 31 Data Points without reading `dps.py`? Run `python -m ac_controller.cli list-dps`.
 
-### Step 4: Reading vs. Sending (Why Cloud Is Split in Two)
+### Step 4: Reading vs. Sending (Tuya Cloud v2.0)
 
 #### When you read state (`ac.get_status()`):
-It makes **two** Tuya Cloud API calls:
-1. `GET /v1.0/devices/{id}` just to check whether the AC is `online`.
+It makes **two** Tuya Cloud v2.0 API calls:
+1. `GET /v2.0/cloud/thing/{id}` just to check `is_online`.
 2. `GET /v2.0/cloud/thing/{id}/shadow/properties` to fetch all 31 DPs. *(Why v2.0? Tuya's older v1.0 status endpoint hides 26 of the 31 features and only shows basic power/temp/mode/fan.)*
 
 Then `ACState.from_properties()` cleans up hardware quirks (dividing raw `power_consumption` by `100.0` to give kWh, and turning `"1"`/`"0"` swing strings into booleans) and returns an immutable (`@dataclass(frozen=True)`) `ACState` object so a status snapshot can't be accidentally modified after it's captured.
@@ -73,9 +73,7 @@ Then `ACState.from_properties()` cleans up hardware quirks (dividing raw `power_
 #### When you send changes (`ac.set_properties()`):
 `set_properties()` wraps `_send_cloud()` in a retry loop (default: 3 attempts with exponential backoff) and raises `CarrierACError` if all retries fail.
 
-`_send_cloud()` splits your update across **two different Tuya Cloud endpoints** because Tuya separates standard controls from custom Thing Model controls:
-1. **Core 4 controls** (`Power`—renamed to `switch` for v1.0—plus `temp_set`, `mode`, `windspeed`) go to `cloud.sendcommand()` (`/v1.0/iot-03/devices/{id}/commands`).
-2. **Everything else** (`digit_light`, `step`, `eco`, `flexicool`, timers, etc.) goes to `POST /v2.0/cloud/thing/{id}/shadow/properties/issue`, with `"properties"` serialized as a **compact JSON string** (that specific Tuya endpoint rejects a nested JSON object).
+`_send_cloud()` sends all validated properties in a single `POST /v2.0/cloud/thing/{id}/shadow/properties/issue` call, with `"properties"` serialized as a **compact JSON string** (that specific Tuya endpoint rejects a nested JSON object).
 
 ### Step 5: Hardware Delays & Quirks (`turn_on`, `turn_off`, `step_louver`)
 Because our example command was `on --temp 25 --louver-steps 1`, `turn_on()` doesn't just send one command and exit—it orchestrates a timed sequence:
@@ -162,7 +160,7 @@ Common flag accepted after any subcommand:
 .\.venv\Scripts\python.exe -m ac_controller.cli set digit_light=false
 ```
 
-**Common `on` flags:** `--temp <16-31>`, `--mode {auto,cold,hot,wet,wind}`, `--fan {1,2,3,4}` (`1`=low, `2`=med, `3`=high, `4`=auto), `--louver-steps <N>`, `--led` / `--no-led` (default `--no-led`), `--xled` / `--no-xled` (default omitted), `--mute` / `--no-mute`, `--delay <seconds>` (default `16.0`).
+**Common `on` flags:** `--temp <17-30>`, `--mode {auto,cold,hot,wet,wind}`, `--fan {1,2,3,4}` (`1`=low, `2`=med, `3`=high, `4`=auto), `--louver-steps <N>`, `--led` / `--no-led` (default `--no-led`), `--xled` / `--no-xled` (default omitted), `--mute` / `--no-mute`, `--delay <seconds>` (default `16.0`).
 
 **Common `off` flags:** `--keep-leds-off` / `--no-keep-leds-off` (default `--keep-leds-off`), `--delay <seconds>` (default `2.0`).
 

@@ -22,7 +22,9 @@ class DPSchemaTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             _ = DP_BY_CODE["temp"]  # aliases removed; canonical codes only
         with self.assertRaises(ValueError):
-            DP_BY_CODE["temp_set"].coerce(10)
+            DP_BY_CODE["temp_set"].coerce(16)
+        with self.assertRaises(ValueError):
+            DP_BY_CODE["temp_set"].coerce(31)
         with self.assertRaises(ValueError):
             DP_BY_CODE["temp_set"].coerce(True)
         with self.assertRaises(ValueError):
@@ -39,7 +41,7 @@ class CarrierACClientTests(unittest.TestCase):
     def test_cloud_get_status_and_issue_command(self) -> None:
         mock_cloud = MagicMock()
         mock_cloud.cloudrequest.side_effect = [
-            {"success": True, "result": {"online": True}},
+            {"success": True, "result": {"is_online": True}},
             {
                 "success": True,
                 "result": {
@@ -55,9 +57,9 @@ class CarrierACClientTests(unittest.TestCase):
                     ]
                 },
             },
-            {"success": True, "result": True},
+            {"success": True, "result": {}},
+            {"success": True, "result": {}},
         ]
-        mock_cloud.sendcommand.return_value = {"success": True, "result": True}
         ac = CarrierAC(
             device_id="dev123",
             access_id="id",
@@ -71,28 +73,29 @@ class CarrierACClientTests(unittest.TestCase):
         self.assertEqual(state.temp_set, 24)
         self.assertEqual(state.power_consumption_kwh, 123.45)
 
-        ac.turn_on(temp_c=25, mode="cold", fan_speed=3, digit_light=False, post_on_delay_s=0)
-        mock_cloud.sendcommand.assert_called_once_with(
-            "dev123",
-            {
-                "commands": [
-                    {"code": "switch", "value": True},
-                    {"code": "temp_set", "value": 25},
-                    {"code": "mode", "value": "cold"},
-                    {"code": "windspeed", "value": "3"},
-                ]
-            },
+        self.assertEqual(mock_cloud.cloudrequest.call_args_list[0].args[0], "/v2.0/cloud/thing/dev123")
+        self.assertEqual(
+            mock_cloud.cloudrequest.call_args_list[1].args[0],
+            "/v2.0/cloud/thing/dev123/shadow/properties",
         )
-        call_args = mock_cloud.cloudrequest.call_args_list[2]
-        self.assertEqual(call_args.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
-        self.assertEqual(call_args.kwargs["action"], "POST")
-        sent_props = json.loads(call_args.kwargs["post"]["properties"])
-        self.assertEqual(sent_props, {"digit_light": False})
+
+        ac.turn_on(temp_c=25, mode="cold", fan_speed=3, digit_light=False, post_on_delay_s=0)
+        first_issue = mock_cloud.cloudrequest.call_args_list[2]
+        self.assertEqual(first_issue.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
+        self.assertEqual(first_issue.kwargs["action"], "POST")
+        self.assertEqual(
+            json.loads(first_issue.kwargs["post"]["properties"]),
+            {"Power": True, "temp_set": 25, "mode": "cold", "windspeed": "3"},
+        )
+
+        second_issue = mock_cloud.cloudrequest.call_args_list[3]
+        self.assertEqual(second_issue.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
+        self.assertEqual(second_issue.kwargs["action"], "POST")
+        self.assertEqual(json.loads(second_issue.kwargs["post"]["properties"]), {"digit_light": False})
 
     def test_cloud_turn_off_blanks_standby_led(self) -> None:
         mock_cloud = MagicMock()
-        mock_cloud.sendcommand.return_value = {"success": True, "result": True}
-        mock_cloud.cloudrequest.return_value = {"success": True, "result": True}
+        mock_cloud.cloudrequest.return_value = {"success": True, "result": {}}
 
         ac = CarrierAC(
             device_id="dev123",
@@ -102,19 +105,20 @@ class CarrierACClientTests(unittest.TestCase):
         )
         ac.turn_off(keep_leds_off=True, post_off_delay_s=0)
 
-        mock_cloud.sendcommand.assert_called_once_with(
-            "dev123",
-            {"commands": [{"code": "switch", "value": False}]},
-        )
-        call_args = mock_cloud.cloudrequest.call_args
-        self.assertEqual(call_args.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
-        self.assertEqual(call_args.kwargs["action"], "POST")
-        sent_props = json.loads(call_args.kwargs["post"]["properties"])
-        self.assertEqual(sent_props, {"digit_light": False})
+        self.assertEqual(mock_cloud.cloudrequest.call_count, 2)
+        first_issue = mock_cloud.cloudrequest.call_args_list[0]
+        self.assertEqual(first_issue.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
+        self.assertEqual(first_issue.kwargs["action"], "POST")
+        self.assertEqual(json.loads(first_issue.kwargs["post"]["properties"]), {"Power": False})
+
+        second_issue = mock_cloud.cloudrequest.call_args_list[1]
+        self.assertEqual(second_issue.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
+        self.assertEqual(second_issue.kwargs["action"], "POST")
+        self.assertEqual(json.loads(second_issue.kwargs["post"]["properties"]), {"digit_light": False})
 
     def test_cloud_error_retries_and_raises(self) -> None:
         mock_cloud = MagicMock()
-        mock_cloud.sendcommand.return_value = {"success": True, "result": False}
+        mock_cloud.cloudrequest.return_value = {"success": False, "msg": "error"}
         ac = CarrierAC(
             device_id="dev123",
             access_id="id",
@@ -123,7 +127,7 @@ class CarrierACClientTests(unittest.TestCase):
         )
         with self.assertRaises(CarrierACError):
             ac.set_properties({"Power": True}, retries=2, backoff_s=0)
-        self.assertEqual(mock_cloud.sendcommand.call_count, 2)
+        self.assertEqual(mock_cloud.cloudrequest.call_count, 2)
 
     def test_cli_parser_defaults(self) -> None:
         parser = build_parser()
