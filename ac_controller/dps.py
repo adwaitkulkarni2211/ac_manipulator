@@ -18,28 +18,28 @@ class DPSpec:
     min_val: int | None = None
     max_val: int | None = None
     choices: tuple[str, ...] | None = None
-    scale: int = 0
 
     def coerce(self, raw: Any) -> Any:
-        """Coerce and validate a user-supplied value for this DP."""
+        """Validate and parse a value for this DP (supporting CLI string inputs)."""
         if not self.writable:
             raise ValueError(f"DP '{self.code}' (id={self.dp_id}) is read-only.")
 
         if self.dp_type == "bool":
             if isinstance(raw, bool):
                 return raw
-            if isinstance(raw, (int, float)) and raw in (0, 1):
-                return bool(raw)
-            if isinstance(raw, str):
-                norm = raw.strip().lower()
-                if norm in ("true", "1", "yes", "on"):
-                    return True
-                if norm in ("false", "0", "no", "off"):
-                    return False
+            if isinstance(raw, str) and raw.strip().lower() in ("true", "false"):
+                return raw.strip().lower() == "true"
             raise ValueError(f"DP '{self.code}' expects a boolean, got {raw!r}.")
 
         if self.dp_type == "value":
-            val = int(round(float(raw)))
+            if isinstance(raw, bool):
+                raise ValueError(f"DP '{self.code}' expects an integer, got {raw!r}.")
+            if isinstance(raw, int):
+                val = raw
+            elif isinstance(raw, str):
+                val = int(raw.strip())
+            else:
+                raise ValueError(f"DP '{self.code}' expects an integer, got {raw!r}.")
             if self.min_val is not None and val < self.min_val:
                 raise ValueError(f"DP '{self.code}' minimum is {self.min_val}, got {val}.")
             if self.max_val is not None and val > self.max_val:
@@ -47,7 +47,9 @@ class DPSpec:
             return val
 
         if self.dp_type == "enum":
-            val_str = str(raw).strip()
+            if not isinstance(raw, str):
+                raise ValueError(f"DP '{self.code}' expects a string, got {raw!r}.")
+            val_str = raw.strip()
             if self.choices and val_str not in self.choices:
                 raise ValueError(
                     f"DP '{self.code}' must be one of {self.choices}, got {val_str!r}."
@@ -88,7 +90,7 @@ DP_SPECS: tuple[DPSpec, ...] = (
     DPSpec(109, "environment_temp", "value", False, "Indoor ambient temperature (°C)", min_val=-40, max_val=100),
     DPSpec(110, "count_on", "value", True, "Hardware countdown power-on timer (minutes)", min_val=0, max_val=1440),
     DPSpec(111, "type", "enum", False, "Hardware type flag (1=cool-only, 2=heat-cool)", choices=("1", "2")),
-    DPSpec(112, "power_consumption", "value", False, "Cumulative energy usage (scale=2 -> kWh)", scale=2),
+    DPSpec(112, "power_consumption", "value", False, "Cumulative energy usage (scale=2 -> kWh)"),
     DPSpec(113, "digit_light", "bool", True, "Indoor unit numeric LED display"),
     DPSpec(114, "vertical_shake", "enum", True, "Vertical louver swing (0=off, 1=on)", choices=("0", "1")),
     DPSpec(115, "horizontal_shake", "enum", True, "Horizontal louver swing (0=off, 1=on)", choices=("0", "1")),
@@ -113,27 +115,3 @@ DP_SPECS: tuple[DPSpec, ...] = (
 )
 
 DP_BY_CODE: dict[str, DPSpec] = {spec.code: spec for spec in DP_SPECS}
-DP_BY_ID: dict[int, DPSpec] = {spec.dp_id: spec for spec in DP_SPECS}
-
-# Aliases accepted by CLI/API callers for convenience.
-CODE_ALIASES: dict[str, str] = {
-    "switch": "Power",
-    "power": "Power",
-    "temp": "temp_set",
-    "fan": "windspeed",
-    "led": "digit_light",
-    "display": "digit_light",
-    "vertical_swing": "vertical_shake",
-    "horizontal_swing": "horizontal_shake",
-}
-
-
-def resolve_dp_code(name: str) -> DPSpec:
-    """Resolve a canonical DP code or friendly alias to its DPSpec."""
-    canonical = CODE_ALIASES.get(name, name)
-    if canonical in DP_BY_CODE:
-        return DP_BY_CODE[canonical]
-    for key, spec in DP_BY_CODE.items():
-        if key.lower() == canonical.lower():
-            return spec
-    raise KeyError(f"Unknown AC DP code: {name!r}")

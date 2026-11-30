@@ -11,7 +11,7 @@ from typing import Any
 from dotenv import load_dotenv
 import tinytuya
 
-from .dps import resolve_dp_code
+from .dps import DP_BY_CODE
 
 # Mapping from canonical Thing-Model codes to Tuya v1.0 Standard Instruction codes.
 V1_STANDARD_CODES: dict[str, str] = {
@@ -146,7 +146,9 @@ class CarrierAC:
 
         validated: dict[str, Any] = {}
         for key, value in properties.items():
-            spec = resolve_dp_code(key)
+            spec = DP_BY_CODE.get(key)
+            if spec is None:
+                raise KeyError(f"Unknown AC DP code: {key!r}")
             validated[spec.code] = spec.coerce(value)
 
         last_err: Exception | None = None

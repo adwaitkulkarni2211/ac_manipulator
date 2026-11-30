@@ -21,7 +21,7 @@ This codebase wraps those 31 raw Data Points in three layers:
            ▼
    ac_controller/client.py     ◄── Talks to Tuya Cloud, handles retries & hardware delays
            │
-           ├──► ac_controller/dps.py   ◄── Translates friendly names (`temp`) -> DP rules & checks types
+           ├──► ac_controller/dps.py   ◄── Holds the 31 DP specs & validates types/bounds
            │
            ▼
    Tuya Cloud OpenAPI (v1.0 + v2.0)
@@ -49,13 +49,13 @@ Here is the exact journey that command takes through the code:
 `CarrierAC.__init__()` calls `load_dotenv()` to load your `.env` file and stores your device ID and Tuya Cloud keys. It **does not** connect to anything yet—the `tinytuya.Cloud` client is created lazily in `_get_cloud()` the first time you read or send a command.
 - It also accepts a `cloud_client` argument so unit tests can pass a fake object without touching the real AC.
 
-### Step 3: Validating & Translating Names (`ac_controller/dps.py`)
-Before *any* command goes over the network, `client.py` sends every key/value pair through `dps.py`:
+### Step 3: Validating DP Names & Values (`ac_controller/dps.py`)
+Before *any* command goes over the network, `client.py` validates every key/value pair against `DP_BY_CODE` in `dps.py`:
 
-1. **`resolve_dp_code(name)`** lets you use friendly aliases instead of remembering internal Tuya names (for example, `temp` -> `temp_set`, `fan` -> `windspeed`, `led` -> `digit_light`, `switch`/`power` -> `Power`, `vertical_swing` -> `vertical_shake`).
+1. **Canonical DP lookup (`DP_BY_CODE[key]`):** Ensures the DP name matches one of the 31 known Tuya DP codes (for example, `Power`, `temp_set`, `windspeed`, `digit_light`, `vertical_shake`).
 2. **`DPSpec.coerce(value)`** enforces the hardware rules for that DP:
    - Blocks writes to read-only DPs like `environment_temp` (room temp) or `power_consumption`.
-   - Normalizes booleans (`"true"`, `"on"`, `"yes"`, `1` -> `True`).
+   - Parses CLI string inputs (`"true"`/`"false"` -> `bool`, `"24"` -> `int`) without fuzzy coercion.
    - Checks temperature bounds (`16`–`31` °C) and enum strings (e.g., `windspeed` must be `"1"`–`"4"`).
    - Raises a clear `ValueError` immediately if something is out of range, instead of letting the AC silently ignore it.
 
@@ -95,10 +95,10 @@ This Carrier model has **no buzzer-mute DP** (`mute=True` only switches the fan 
 
 - **Always beeps (cannot be silenced over Wi-Fi):**
   - Turning power **ON** or **OFF** (`on`, `off`, `Power=true/false`) triggers a power beep and resets `digit_light=True`.
-  - Sending `digit_light=False` (`led=false`) to turn the display/Wi-Fi LED off beeps once.
+  - Sending `digit_light=False` to turn the display/Wi-Fi LED off beeps once.
   - Because `on` (default `--no-led`) and `off` (default `--keep-leds-off`) each toggle `Power` and then send `digit_light=False`, they normally beep **twice**.
 - **Completely silent (`0` beeps):**
-  - Once `DigitLED` is already `False` (`status` shows `DigitLED=False`), **do not** include `led=false` again. Changing temperature (`set temp=26`), fan speed (`set fan=2`), moving the louver (`step --count 1`), or setting hardware timers (`count_on` / `count_off`) makes **zero sound**.
+  - Once `DigitLED` is already `False` (`status` shows `DigitLED=False`), **do not** include `digit_light=false` again. Changing temperature (`set temp_set=26`), fan speed (`set windspeed=2`), moving the louver (`step --count 1`), or setting hardware timers (`count_on` / `count_off`) makes **zero sound**.
 
 ---
 
@@ -156,10 +156,10 @@ Common flag accepted after any subcommand:
 # Move louver without changing anything else
 .\.venv\Scripts\python.exe -m ac_controller.cli step --count 2
 
-# Set any writable DP or alias directly (silent when DigitLED is already False)
-.\.venv\Scripts\python.exe -m ac_controller.cli set temp=26 fan=2
+# Set any writable DP directly (silent when DigitLED is already False)
+.\.venv\Scripts\python.exe -m ac_controller.cli set temp_set=26 windspeed=2
 .\.venv\Scripts\python.exe -m ac_controller.cli set eco=true flexicool=FC2 count_off=60
-.\.venv\Scripts\python.exe -m ac_controller.cli set led=false
+.\.venv\Scripts\python.exe -m ac_controller.cli set digit_light=false
 ```
 
 **Common `on` flags:** `--temp <16-31>`, `--mode {auto,cold,hot,wet,wind}`, `--fan {1,2,3,4}` (`1`=low, `2`=med, `3`=high, `4`=auto), `--louver-steps <N>`, `--led` / `--no-led` (default `--no-led`), `--xled` / `--no-xled` (default omitted), `--mute` / `--no-mute`, `--delay <seconds>` (default `16.0`).
@@ -168,7 +168,7 @@ Common flag accepted after any subcommand:
 
 ### Using `CarrierAC` in Python
 
-`ac_controller/__init__.py` re-exports `CarrierAC`, `ACState`, `CarrierACError`, `DPSpec`, `DP_BY_CODE`, and `DP_BY_ID`:
+`ac_controller/__init__.py` re-exports `CarrierAC`, `ACState`, `CarrierACError`, `DPSpec`, and `DP_BY_CODE`:
 
 ```python
 from ac_controller import CarrierAC

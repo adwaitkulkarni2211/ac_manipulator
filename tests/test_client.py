@@ -8,24 +8,31 @@ from unittest.mock import MagicMock
 
 from ac_controller import ACState, CarrierAC, CarrierACError
 from ac_controller.cli import build_parser
-from ac_controller.dps import resolve_dp_code
+from ac_controller.dps import DP_BY_CODE
 
 
 class DPSchemaTests(unittest.TestCase):
-    def test_coercion_and_aliases(self) -> None:
-        self.assertEqual(resolve_dp_code("switch").code, "Power")
-        self.assertTrue(resolve_dp_code("switch").coerce("true"))
-        self.assertFalse(resolve_dp_code("led").coerce("0"))
-        self.assertEqual(resolve_dp_code("temp").coerce("24"), 24)
-        self.assertEqual(resolve_dp_code("fan").coerce(3), "3")
+    def test_strict_validation_and_cli_parsing(self) -> None:
+        self.assertTrue(DP_BY_CODE["Power"].coerce("true"))
+        self.assertFalse(DP_BY_CODE["digit_light"].coerce("false"))
+        self.assertEqual(DP_BY_CODE["temp_set"].coerce("24"), 24)
+        self.assertEqual(DP_BY_CODE["windspeed"].coerce("3"), "3")
 
     def test_validation_rejects_bad_values(self) -> None:
+        with self.assertRaises(KeyError):
+            _ = DP_BY_CODE["temp"]  # aliases removed; canonical codes only
         with self.assertRaises(ValueError):
-            resolve_dp_code("temp_set").coerce(10)
+            DP_BY_CODE["temp_set"].coerce(10)
         with self.assertRaises(ValueError):
-            resolve_dp_code("mode").coerce("invalid")
+            DP_BY_CODE["temp_set"].coerce(True)
         with self.assertRaises(ValueError):
-            resolve_dp_code("environment_temp").coerce(22)  # read-only
+            DP_BY_CODE["digit_light"].coerce("yes")
+        with self.assertRaises(ValueError):
+            DP_BY_CODE["windspeed"].coerce(3)
+        with self.assertRaises(ValueError):
+            DP_BY_CODE["mode"].coerce("invalid")
+        with self.assertRaises(ValueError):
+            DP_BY_CODE["environment_temp"].coerce(22)  # read-only
 
 
 class CarrierACClientTests(unittest.TestCase):
