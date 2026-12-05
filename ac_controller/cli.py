@@ -10,6 +10,8 @@ from typing import Any
 
 from .client import CarrierAC
 from .dps import DP_SPECS
+from .planner import ACPlanner
+from .validator import validate_plan
 
 
 def _parse_kv_pairs(pairs: list[str]) -> dict[str, Any]:
@@ -84,6 +86,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_set = sub.add_parser("set", parents=[sub_common], help="Set arbitrary DP key=value pairs.")
     p_set.add_argument("items", nargs="+", help="Pairs like digit_light=false temp_set=24")
 
+    p_plan = sub.add_parser(
+        "plan",
+        parents=[sub_common],
+        help="Convert a plain-English request into a structured AC command plan via Gemini.",
+    )
+    p_plan.add_argument("prompt", help="Plain-English instruction, e.g. 'turn off in 30 mins'.")
+    p_plan.add_argument(
+        "--with-state",
+        action="store_true",
+        help="Fetch current AC state from Tuya Cloud and include safe fields in the prompt.",
+    )
+    p_plan.add_argument(
+        "--validate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Validate the generated plan against AC hardware rules (default: true).",
+    )
+
     return parser
 
 
@@ -112,6 +132,30 @@ def main(argv: list[str] | None = None) -> int:
                 rw = "RW" if r["writable"] else "RO"
                 extra = r["choices"] or (f"{r['min']}..{r['max']}" if r["min"] is not None else "")
                 print(f"{r['id']:>3} [{rw}] {r['code']:<20} ({r['type']:<6}) {extra} - {r['description']}")
+        return 0
+
+    if args.command == "plan":
+        state = CarrierAC().get_status() if args.with_state else None
+        plan = ACPlanner().plan(args.prompt, state=state)
+        warnings: tuple[str, ...] = ()
+        if args.validate:
+            validated = validate_plan(plan, initial_state=state)
+            plan = validated.plan
+            warnings = validated.warnings
+        if args.json:
+            out = plan.to_dict()
+            if args.validate:
+                out["validated"] = True
+                out["warnings"] = list(warnings)
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"[{plan.status}] {plan.summary}")
+            for cmd in plan.commands:
+                timing = "now" if cmd.immediate else cmd.execute_at
+                note_suffix = f" ({cmd.note})" if cmd.note else ""
+                print(f"  Phase {cmd.phase} [{timing}] {cmd.action} {json.dumps(cmd.params)}{note_suffix}")
+            for warn in warnings:
+                print(f"  Warning: {warn}")
         return 0
 
     ac = CarrierAC()

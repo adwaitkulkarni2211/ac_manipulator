@@ -204,3 +204,9 @@ Most of them are historical, except two that remain useful if your AC's IP, `loc
 ```
 
 Raw outputs and APK/MITM captures live in `recon/captures/` (which is `.gitignore`d because it contains secrets like `local_key` and `device_id`).
+
+---
+
+## 6. Draft Plans (`plan/`)
+
+The `plan/` directory holds non-final draft requirements for upcoming Milestone 2 components (`01-llm-integration.md`, `02-telegram-bot.md`, `03-gcp-deployment.md`).
