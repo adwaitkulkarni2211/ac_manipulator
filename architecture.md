@@ -1,6 +1,6 @@
 # How This Repo Works (`ac_controller`)
 
-This repository lets you read and control a **Carrier Wi-Fi-CMI** air conditioner from your terminal or Python scripts over the internet via **Tuya Cloud** (so it works from anywhere, including cloud runners/schedulers).
+This repository lets you read and control a **Carrier Wi-Fi-CMI** air conditioner from your terminal, Python scripts, or serverless HTTP workers (e.g., GCP Cloud Run + Cloud Tasks) via **Tuya Cloud** and **Google Gemini**.
 
 > If you are opening this repo for the first time, this is the only doc you need. (For the raw reverse-engineering notes behind *why* the hardware behaves like this, see [lessons-learned.md](lessons-learned.md).)
 
@@ -8,20 +8,27 @@ This repository lets you read and control a **Carrier Wi-Fi-CMI** air conditione
 
 ## 1. The Big Picture
 
-Under the hood, the Carrier Wi-Fi-CMI AC runs on **Tuya** hardware. Instead of talking in English ("set temp to 24"), the AC exposes 31 numbered settings called **Data Points (DPs)**—like DP `1` for power, DP `2` for target temperature, and DP `113` for the front LED display.
+Under the hood, the Carrier Wi-Fi-CMI AC runs on **Tuya** hardware. Instead of talking in English ("set temp to 24"), the AC exposes 31 numbered settings called **Data Points (DPs)**—like DP `1` (`Power`), DP `2` (`temp_set`), and DP `113` (`digit_light`).
 
-This codebase wraps those 31 raw Data Points in three layers:
+`ac_controller` is **100% stateless and `time.sleep()`-free** so every command or scheduled phase executes in a single fast request:
 
 ```text
-  You (Terminal or Python)
+  You (Terminal / Webhook)
            │
            ▼
-   ac_controller/cli.py        ◄── Parses your terminal command (`on`, `off`, `set`, `status`)
+   ac_controller/cli.py        ◄── Parses CLI commands (`status`, `on`, `off`, `step`, `set`, `plan`, `run-phase`)
+           │
+           ├──► ac_controller/planner.py    ◄── Builds privacy-safe prompt & parses Gemini JSON (`delay_s`, `params`)
+           │         └──► ac_controller/llm.py       ◄── Single-shot Gemini REST client with instant model failover
+           │
+           ├──► ac_controller/validator.py  ◄── Simulates `delay_s` timeline, standby DP rules, timers, & wake buffers
+           │
+           ├──► ac_controller/executor.py   ◄── `PhaseRunner` executes 1 phase & chains Phase N+1 via `PhaseScheduler`
            │
            ▼
-   ac_controller/client.py     ◄── Talks to Tuya Cloud, handles retries & hardware delays
+   ac_controller/client.py     ◄── Single-shot Tuya Cloud v2.0 client + `DeviceOfflineError` (`40000801`) detection
            │
-           ├──► ac_controller/dps.py   ◄── Holds the 31 DP specs & validates types/bounds
+           ├──► ac_controller/dps.py        ◄── Holds the 31 DP specs & validates types/bounds
            │
            ▼
    Tuya Cloud OpenAPI (v2.0)
@@ -29,78 +36,45 @@ This codebase wraps those 31 raw Data Points in three layers:
 
 ---
 
-## 2. Walkthrough: What Happens When You Run a Command
+## 2. Stateless Chained Phase Model
 
-Suppose you run:
+Timed sequences (like turning the AC on and blanking the front LED 16 seconds later, or arming `count_off` and then `count_on`) are represented as an ordered list of **atomic DP phases** rather than blocking `time.sleep()` calls:
 
-```powershell
-.\.venv\Scripts\python.exe -m ac_controller.cli on --temp 25 --louver-steps 1
-```
+- **`phase`** (`int`, 1-based): Sequential phase number (`1..N`).
+- **`delay_s`** (`int >= 0`): Seconds to wait *before* executing this phase—measured from `now` for Phase 1, and from Phase `N-1` completion for Phase `N > 1`.
+- **`params`** (`dict[str, Any]`): Canonical writable Tuya DPs sent in a single `set_properties` call (including `Power` and `step`).
+- **`note`** (`str`): Optional diagnostic explanation.
 
-Here is the exact journey that command takes through the code:
-
-### Step 1: Parsing the Command (`ac_controller/cli.py`)
-1. Python runs `main()` in `ac_controller/cli.py`.
-2. `build_parser()` sets up the subcommands (`status`, `list-dps`, `on`, `off`, `step`, `set`), each inheriting `--json` from a shared `sub_common` parent parser.
-3. If you ran `list-dps`, it prints the 31 DPs from `dps.py` and exits right away without making any network calls.
-4. For any real AC command, `cli.py` creates a `CarrierAC()` instance and calls the matching method (here, `ac.turn_on(...)`).
-
-### Step 2: Lazy Configuration (`ac_controller/client.py`)
-`CarrierAC.__init__()` calls `load_dotenv()` to load your `.env` file and stores your device ID and Tuya Cloud keys. It **does not** connect to anything yet—the `tinytuya.Cloud` client is created lazily in `_get_cloud()` the first time you read or send a command.
-- It also accepts a `cloud_client` argument so unit tests can pass a fake object without touching the real AC.
-
-### Step 3: Validating DP Names & Values (`ac_controller/dps.py`)
-Before *any* command goes over the network, `client.py` validates every key/value pair against `DP_BY_CODE` in `dps.py`:
-
-1. **Canonical DP lookup (`DP_BY_CODE[key]`):** Ensures the DP name matches one of the 31 known Tuya DP codes (for example, `Power`, `temp_set`, `windspeed`, `digit_light`, `vertical_shake`).
-2. **`DPSpec.coerce(value)`** enforces the hardware rules for that DP:
-   - Blocks writes to read-only DPs like `environment_temp` (room temp) or `power_consumption`.
-   - Parses CLI string inputs (`"true"`/`"false"` -> `bool`, `"24"` -> `int`) without fuzzy coercion.
-   - Checks temperature bounds (`17`–`30` °C) and enum strings (e.g., `windspeed` must be `"1"`–`"4"`).
-   - Raises a clear `ValueError` immediately if something is out of range, instead of letting the AC silently ignore it.
-
-> Want to see all 31 Data Points without reading `dps.py`? Run `python -m ac_controller.cli list-dps`.
-
-### Step 4: Reading vs. Sending (Tuya Cloud v2.0)
-
-#### When you read state (`ac.get_status()`):
-It makes **two** Tuya Cloud v2.0 API calls:
-1. `GET /v2.0/cloud/thing/{id}` just to check `is_online`.
-2. `GET /v2.0/cloud/thing/{id}/shadow/properties` to fetch all 31 DPs. *(Why v2.0? Tuya's older v1.0 status endpoint hides 26 of the 31 features and only shows basic power/temp/mode/fan.)*
-
-Then `ACState.from_properties()` cleans up hardware quirks (dividing raw `power_consumption` by `100.0` to give kWh, and turning `"1"`/`"0"` swing strings into booleans) and returns an immutable (`@dataclass(frozen=True)`) `ACState` object so a status snapshot can't be accidentally modified after it's captured.
-
-#### When you send changes (`ac.set_properties()`):
-`set_properties()` wraps `_send_cloud()` in a retry loop (default: 3 attempts with exponential backoff) and raises `CarrierACError` if all retries fail.
-
-`_send_cloud()` sends all validated properties in a single `POST /v2.0/cloud/thing/{id}/shadow/properties/issue` call, with `"properties"` serialized as a **compact JSON string** (that specific Tuya endpoint rejects a nested JSON object).
-
-### Step 5: Hardware Delays & Quirks (`turn_on`, `turn_off`, `step_louver`)
-Because our example command was `on --temp 25 --louver-steps 1`, `turn_on()` doesn't just send one command and exit—it orchestrates a timed sequence:
-
-1. **Power + settings first:** Sends `Power=True` and `temp_set=25` together via `set_state()`.
-2. **Wait 16 seconds (`post_on_delay_s=16.0`):** On every power transition (`OFF -> ON` or `ON -> OFF`), the AC's microcontroller resets `digit_light` back to `True` and displays `"CL"` on the indoor panel for ~15 seconds. If you send `digit_light=False` immediately, the startup routine overwrites it. Waiting 16s lets `"CL"` finish, then `turn_on()` sends `digit_light=False` (default `--no-led`) to turn off both the temperature digits and the Wi-Fi indicator LED.
-   - *Why `xled` is `None` by default:* Sending `xled` caused extra beeps on this unit with no visible LED change, so `turn_on()` omits it unless you explicitly pass `--xled` / `--no-xled`.
-3. **Wait 0.7s, then step the louver:** This AC doesn't have an "angle = 1..5" setting. Instead, it has a pulse DP (`step=True`) that nudges the vent blade one notch each time you trigger it. `step_louver()` pulses `step=True` with a `0.7s` pause between pulses so each step registers cleanly.
-
-Similarly, `turn_off()` sends `Power=False`, waits **2 seconds** (`post_off_delay_s=2.0`), and re-sends `digit_light=False` so the Wi-Fi indicator LED doesn't stay glowing in standby.
+### Chained Scheduling & Retries (`executor.py`)
+`PhaseRunner` executes **one phase at a time** and delegates future waits to a `PhaseScheduler` protocol (`schedule(plan_id, phase, delay_s, attempt=1)`):
+1. **`start_plan()`**: Validates the plan. If `Phase 1.delay_s == 0`, executes Phase 1 immediately; if `Phase 1.delay_s > 0`, enqueues Phase 1 on `PhaseScheduler` without touching the AC.
+2. **`run_phase()`**: Enforces live hardware guards (`PendingPowerOffError` before `count_on > 0`; `PendingTimerError` while `count_on > 0` before a delayed `digit_light=False`), issues `ac.set_properties(cmd.params)`, and enqueues `Phase N+1` (with `delay_s = Phase[N+1].delay_s`) **only after Phase `N` succeeds**.
+3. **3-Retry Wake/Offline Handling**: If Tuya reports `is_online=False` (stale cache), `PhaseRunner` still attempts the issue; if Tuya returns `40000801` (`DeviceOfflineError`) or a live guard triggers (`RetryablePhaseError`), `PhaseRunner` defers and re-schedules the **same** phase up to 3 retries (`attempt=1..4`) before logging an `ERROR` and aborting remaining phases.
 
 ---
 
-## 3. Hardware Beep Rules (Good to Know Before Automating)
+## 3. Hardware Rules Enforced by `validator.py`
+
+1. **Standby DP restriction (`Power=False`)**: The indoor MCU silently ignores operating settings (`temp_set`, `mode`, `windspeed`, `mute`, `turbo`, `eco`, `sleep`, `flexicool`, `vertical_shake`, `horizontal_shake`, `step`) while `Power` is `False` (or alongside `count_on`). `validate_plan()` rejects them unless `Power=True` is in the same phase or they run in a post-wake phase after `count_on` completes.
+2. **Power-on `"CL"` window (16s) & post-`count_on` buffer (80s)**: Every power-on resets `digit_light=True` and shows `"CL"` for ~16s. `validate_plan()` requires `delay_s >= 16` after `Power=True`, and `>= count_on * 60 + 80` seconds after arming `count_on` (accounting for 1-minute MCU tick jitter + `"CL"`), before blanking `digit_light=False`.
+3. **Timer bounds & exclusivity**: `count_off` accepts `0` or `30..1440` minutes (`<30m` must schedule `Power=False` via `delay_s`). `count_on` and `count_off` share one MCU timer slot and cannot overlap.
+4. **Silent timer arming**: `digit_light` must be `False` before arming `count_on` or `count_off` so the unit does not beep unnecessarily.
+
+---
+
+## 4. Hardware Beep Rules (Good to Know Before Automating)
 
 This Carrier model has **no buzzer-mute DP** (`mute=True` only switches the fan to ultra-quiet mode). Instead, whether the AC beeps depends on `digit_light`:
 
 - **Always beeps (cannot be silenced over Wi-Fi):**
-  - Turning power **ON** or **OFF** (`on`, `off`, `Power=true/false`) triggers a power beep and resets `digit_light=True`.
+  - Turning power **ON** or **OFF** (`Power=true/false`) triggers a power beep and resets `digit_light=True`.
   - Sending `digit_light=False` to turn the display/Wi-Fi LED off beeps once.
-  - Because `on` (default `--no-led`) and `off` (default `--keep-leds-off`) each toggle `Power` and then send `digit_light=False`, they normally beep **twice**.
 - **Completely silent (`0` beeps):**
-  - Once `DigitLED` is already `False` (`status` shows `DigitLED=False`), **do not** include `digit_light=false` again. Changing temperature (`set temp_set=26`), fan speed (`set windspeed=2`), moving the louver (`step --count 1`), or setting hardware timers (`count_on` / `count_off`) makes **zero sound**.
+  - Once `DigitLED` is already `False` (`status` shows `DigitLED=False`), **do not** include `digit_light=false` again. Changing temperature (`set temp_set=26`), fan speed (`set windspeed=2`), pulsing the louver (`step`), or setting hardware timers (`count_on` / `count_off`) makes **zero sound**.
 
 ---
 
-## 4. Setup & Daily Usage
+## 5. Setup & Daily Usage
 
 ### Prerequisites & Installation
 - Python 3.10+
@@ -112,95 +86,58 @@ python -m venv .venv
 Copy-Item .env.example .env
 ```
 
-Fill in `.env`:
-
-| Variable | Needed For | What It Is |
-| :--- | :--- | :--- |
-| `TUYA_REGION` | Cloud | Tuya data center (`in`, `us`, `eu`, etc.). Default: `in`. |
-| `TUYA_ACCESS_ID` | Cloud | Client ID / Access ID from your Tuya Cloud project. |
-| `TUYA_ACCESS_SECRET` | Cloud | Client Secret / Access Secret from your Tuya Cloud project. |
-| `TUYA_DEVICE_ID` | Cloud & Recon | Your AC's Tuya Device ID. |
-| `TUYA_LOCAL_IP` | Recon only (`probe_all_dps.py`) | Optional AC LAN IP for local diagnostic probing. |
+Fill in `.env` (`TUYA_REGION`, `TUYA_ACCESS_ID`, `TUYA_ACCESS_SECRET`, `TUYA_DEVICE_ID`, `GEMINI_API_KEY`). Runtime settings (`[gemini]` models/timeout, `[planner]` timezone and `system_prompt`) live in [config.toml](config.toml) and can also be loaded from `AC_CONFIG_URI` (local path or `gs://` GCS URI).
 
 ### Run the Offline Tests
-`tests/test_client.py` mocks `tinytuya.Cloud`, so you can verify everything without touching your AC:
-
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 ### CLI Cheat Sheet
 
-Common flag accepted after any subcommand:
-- `--json` (prints raw JSON instead of summary text)
+Common flag accepted after any subcommand: `--json` (prints raw JSON instead of summary text).
+
+> **Note on `on`, `off`, and `step`:** Because `ac_controller` is `sleep()`-free, `on`, `off`, and `step` are single-shot commands. `on` does not block 16s to blank `digit_light`, and `off` does not block 2s to blank the standby LED—run `set digit_light=false` afterward or use `plan`.
 
 ```powershell
 # Read current AC state (or see all 31 DPs)
 .\.venv\Scripts\python.exe -m ac_controller.cli status
-.\.venv\Scripts\python.exe -m ac_controller.cli status --json
 .\.venv\Scripts\python.exe -m ac_controller.cli list-dps
 
-# Turn ON at 25°C, keep LEDs off after 16s startup (default), step louver once
-.\.venv\Scripts\python.exe -m ac_controller.cli on --temp 25 --louver-steps 1
-
-# Turn ON with full options and LEDs kept on
-.\.venv\Scripts\python.exe -m ac_controller.cli on --temp 24 --mode cold --fan 3 --mute --led
-
-# Turn OFF and blank the standby Wi-Fi LED after 2s (default)
+# Single-shot direct controls
+.\.venv\Scripts\python.exe -m ac_controller.cli on --temp 25 --mode cold --fan 3
 .\.venv\Scripts\python.exe -m ac_controller.cli off
-# Turn OFF with 1 beep (leaves standby Wi-Fi LED on)
-.\.venv\Scripts\python.exe -m ac_controller.cli off --no-keep-leds-off
-
-# Move louver without changing anything else
-.\.venv\Scripts\python.exe -m ac_controller.cli step --count 2
-
-# Set any writable DP directly (silent when DigitLED is already False)
+.\.venv\Scripts\python.exe -m ac_controller.cli step
 .\.venv\Scripts\python.exe -m ac_controller.cli set temp_set=26 windspeed=2
-.\.venv\Scripts\python.exe -m ac_controller.cli set eco=true flexicool=FC2 count_off=60
 .\.venv\Scripts\python.exe -m ac_controller.cli set digit_light=false
+
+# Plan with Gemini (dry-run, or --execute Phase 1 and show scheduled Phase 2)
+.\.venv\Scripts\python.exe -m ac_controller.cli plan "turn on at 25C and blank display" --with-state
+.\.venv\Scripts\python.exe -m ac_controller.cli plan "turn off in 30 mins" --with-state --execute --json
+
+# Manually trigger a specific phase from a saved plan JSON file
+.\.venv\Scripts\python.exe -m ac_controller.cli run-phase plan.json --phase 2 --plan-id local-1
 ```
 
-**Common `on` flags:** `--temp <17-30>`, `--mode {auto,cold,hot,wet,wind}`, `--fan {1,2,3,4}` (`1`=low, `2`=med, `3`=high, `4`=auto), `--louver-steps <N>`, `--led` / `--no-led` (default `--no-led`), `--xled` / `--no-xled` (default omitted), `--mute` / `--no-mute`, `--delay <seconds>` (default `16.0`).
-
-**Common `off` flags:** `--keep-leds-off` / `--no-keep-leds-off` (default `--keep-leds-off`), `--delay <seconds>` (default `2.0`).
-
-### Using `CarrierAC` in Python
-
-`ac_controller/__init__.py` re-exports `CarrierAC`, `ACState`, `CarrierACError`, `DPSpec`, and `DP_BY_CODE`:
+### Using `ac_controller` in Python
 
 ```python
-from ac_controller import CarrierAC
+from ac_controller import ACPlanner, CarrierAC, PhaseRunner, RecordingScheduler, validate_plan
 
-ac = CarrierAC()  # reads .env automatically
-
+ac = CarrierAC()
 state = ac.get_status()
-print(state.power, state.temp_set, state.temp_current)
+plan = ACPlanner().plan("turn on at 25C", state=state)
+validated = validate_plan(plan, initial_state=state)
 
-# Power on (beeps), blank LEDs after 16s (beeps), then step louver silently
-ac.turn_on(temp_c=25, mode="cold", fan_speed="4", digit_light=False, louver_steps=1)
-
-# Silent updates while DigitLED=False
-ac.set_state(temp_c=26, fan_speed="2")
-ac.step_louver(1)
-
-# Power off and blank standby Wi-Fi LED
-ac.turn_off(keep_leds_off=True)
+scheduler = RecordingScheduler()
+runner = PhaseRunner(ac, scheduler)
+start_res = runner.start_plan(validated)
+print(start_res.status, scheduler.scheduled)
 ```
 
 ---
 
-## 5. What the `recon/` Folder Is
+## 6. What the `recon/` & `plan/` Folders Are
 
-The `recon/` directory contains the one-off diagnostic and reverse-engineering scripts used to figure out that this AC uses Tuya instead of Midea (`discover_ac.py`, `iphone_mitm_logger.py`, `inspect_capture.py`, `extract_tuya_bmp.py`) and to inspect its Cloud/LAN payloads.
-
-Most of them are historical, except two that remain useful if your AC's IP, `local_key`, or DP schema ever changes:
-
-```powershell
-# Re-read full Cloud v2.0 Thing Model + current properties + LAN status
-.\.venv\Scripts\python.exe recon\probe_all_dps.py
-
-# Check basic Tuya Cloud v1.0 device list, functions, and local key
-.\.venv\Scripts\python.exe recon\tuya_cloud_probe.py
-```
-
-Raw outputs and APK/MITM captures live in `recon/captures/` (which is `.gitignore`d because it contains secrets like `local_key` and `device_id`).
+- **`recon/`**: One-off diagnostic and reverse-engineering scripts (`probe_all_dps.py`, `tuya_cloud_probe.py`, etc.). Raw outputs in `recon/captures/` are `.gitignore`d.
+- **`plan/`**: Draft design notes for Milestone 2 components (`01-llm-integration.md`, `02-telegram-bot.md`, `03-gcp-deployment.md`).

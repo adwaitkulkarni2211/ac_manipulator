@@ -26,3 +26,6 @@ devices.json
 snapshot.json
 .tuya_dp_cache.json
 
+/openspec
+/.agents
+/.vscode
