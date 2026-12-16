@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import json
-import os
-import time
+import logging
 from typing import Any, Protocol
 
 import httpx
-from dotenv import load_dotenv
+
+from .config import get_config, get_secret
+
+logger = logging.getLogger("ac_controller.llm")
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.6-flash", "gemini-3.5-flash-lite")
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_FAILOVER_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
 class LLMError(RuntimeError):
@@ -35,17 +37,7 @@ class LLMProvider(Protocol):
 
 
 class _NonRetryableLLMError(LLMError):
-    """Raised for 4xx client/config errors that should not be retried."""
-
-
-def _parse_retry_after(header_val: str | None) -> float | None:
-    if not header_val:
-        return None
-    try:
-        delay = float(header_val.strip())
-    except ValueError:
-        return None
-    return max(0.0, delay)
+    """Raised for 4xx client/config errors that should not fail over or retry."""
 
 
 def _extract_gemini_text(payload: dict[str, Any]) -> str:
@@ -78,12 +70,6 @@ def _extract_gemini_text(payload: dict[str, Any]) -> str:
     return raw_text
 
 
-def _parse_fallback_models(raw: str | None) -> tuple[str, ...]:
-    if raw is None:
-        return DEFAULT_FALLBACK_MODELS
-    return tuple(m.strip() for m in raw.split(",") if m.strip())
-
-
 class GeminiProvider:
     """Google Gemini API provider using the AI Studio REST `generateContent` endpoint."""
 
@@ -94,31 +80,24 @@ class GeminiProvider:
         model: str | None = None,
         fallback_models: tuple[str, ...] | list[str] | None = None,
         thinking_level: str | None = None,
-        timeout_s: float = 30.0,
-        retries: int = 3,
-        backoff_s: float = 1.0,
-        temperature: float = 0.1,
+        timeout_s: float | None = None,
+        temperature: float | None = None,
         http_client: httpx.Client | None = None,
     ) -> None:
-        load_dotenv()
-        self.api_key = (api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")).strip()
-        self.model = (
-            (model if model is not None else os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)).strip()
-            or DEFAULT_GEMINI_MODEL
-        )
+        gemini_cfg = get_config().get("gemini", {})
+        self.api_key = (api_key if api_key is not None else get_secret("GEMINI_API_KEY")).strip()
+        self.model = str(model if model is not None else gemini_cfg.get("model", DEFAULT_GEMINI_MODEL)).strip() or DEFAULT_GEMINI_MODEL
         if fallback_models is not None:
-            raw_fallbacks = tuple(m.strip() for m in fallback_models if m and m.strip())
+            raw_fallbacks = tuple(str(m).strip() for m in fallback_models if m and str(m).strip())
         else:
-            raw_fallbacks = _parse_fallback_models(os.getenv("GEMINI_FALLBACK_MODELS"))
+            raw_fallbacks = tuple(str(m).strip() for m in gemini_cfg.get("fallback_models", DEFAULT_FALLBACK_MODELS) if str(m).strip())
         self.fallback_models: tuple[str, ...] = tuple(
             dict.fromkeys(m for m in raw_fallbacks if m != self.model)
         )
-        raw_thinking = thinking_level if thinking_level is not None else os.getenv("GEMINI_THINKING_LEVEL")
-        self.thinking_level = raw_thinking.strip().upper() if raw_thinking and raw_thinking.strip() else None
-        self.timeout_s = timeout_s
-        self.retries = max(1, retries)
-        self.backoff_s = max(0.0, backoff_s)
-        self.temperature = temperature
+        raw_thinking = thinking_level if thinking_level is not None else gemini_cfg.get("thinking_level")
+        self.thinking_level = str(raw_thinking).strip().upper() if raw_thinking and str(raw_thinking).strip() else None
+        self.timeout_s = float(gemini_cfg.get("timeout_s", 30.0) if timeout_s is None else timeout_s)
+        self.temperature = float(gemini_cfg.get("temperature", 0.1) if temperature is None else temperature)
         self._http_client = http_client
 
     def _endpoint(self, model: str | None = None) -> str:
@@ -136,6 +115,7 @@ class GeminiProvider:
         response_schema: dict[str, Any],
     ) -> dict[str, Any]:
         if not self.api_key:
+            logger.error("GEMINI_API_KEY is missing; cannot call Gemini.")
             raise LLMError("GEMINI_API_KEY is required.")
 
         gen_config: dict[str, Any] = {
@@ -164,69 +144,64 @@ class GeminiProvider:
         }
 
         last_err: Exception | None = None
+        used_model = self.model
         for candidate_model in self._model_candidates():
             try:
-                raw_payload = self._post_with_retries(
+                logger.info("Calling Gemini model '%s'...", candidate_model)
+                raw_payload = self._post_once(
                     model=candidate_model,
                     body=body,
                     headers=headers,
                 )
+                used_model = candidate_model
                 break
-            except _NonRetryableLLMError:
+            except _NonRetryableLLMError as exc:
+                logger.error("Gemini model '%s' returned non-retryable error: %s", candidate_model, exc)
                 raise
             except LLMError as exc:
+                logger.warning("Gemini model '%s' failed; failing over: %s", candidate_model, exc)
                 last_err = exc
         else:
+            logger.error("All Gemini models %s failed: %s", self._model_candidates(), last_err)
             raise LLMError(f"All Gemini models {self._model_candidates()} failed: {last_err}")
 
         raw_text = _extract_gemini_text(raw_payload)
+        logger.info("Gemini (%s) raw response: %s", used_model, raw_text)
         try:
             parsed = json.loads(raw_text)
         except json.JSONDecodeError as exc:
+            logger.error("Gemini (%s) returned invalid JSON: %s\nRaw body: %s", used_model, exc, raw_text)
             raise LLMError(f"Gemini returned invalid JSON: {exc}") from exc
 
         if not isinstance(parsed, dict):
+            logger.error("Expected JSON object from Gemini (%s), got %s.", used_model, type(parsed).__name__)
             raise LLMError(f"Expected JSON object from Gemini, got {type(parsed).__name__}.")
         return parsed
 
-    def _post_with_retries(
+    def _post_once(
         self,
         *,
         model: str,
         body: dict[str, Any],
         headers: dict[str, str],
     ) -> dict[str, Any]:
-        last_err: Exception | None = None
-        for attempt in range(1, self.retries + 1):
-            retry_delay: float | None = None
-            try:
-                resp = self._send_request(model=model, body=body, headers=headers)
-                if resp.status_code in _RETRYABLE_STATUS_CODES:
-                    retry_delay = _parse_retry_after(resp.headers.get("Retry-After"))
-                    raise LLMError(
-                        f"Gemini API transient HTTP {resp.status_code} ({model}): {resp.text[:300]}"
-                    )
-                if resp.status_code >= 400:
-                    raise _NonRetryableLLMError(
-                        f"Gemini API HTTP {resp.status_code} ({model}): {resp.text[:300]}"
-                    )
-                data = resp.json()
-                if not isinstance(data, dict):
-                    raise LLMError(f"Unexpected Gemini JSON envelope type: {type(data).__name__}")
-                return data
-            except _NonRetryableLLMError:
-                raise
-            except httpx.RequestError as exc:
-                last_err = LLMError(f"Gemini API request failed ({model}): {exc}")
-            except LLMError as exc:
-                last_err = exc
+        try:
+            resp = self._send_request(model=model, body=body, headers=headers)
+        except httpx.RequestError as exc:
+            raise LLMError(f"Gemini API request failed ({model}): {exc}") from exc
 
-            if attempt < self.retries:
-                sleep_s = retry_delay if retry_delay is not None else self.backoff_s * (2 ** (attempt - 1))
-                if sleep_s > 0:
-                    time.sleep(sleep_s)
-
-        raise LLMError(f"Gemini model '{model}' failed after {self.retries} attempt(s): {last_err}")
+        if resp.status_code in _FAILOVER_STATUS_CODES:
+            raise LLMError(
+                f"Gemini API transient HTTP {resp.status_code} ({model}): {resp.text[:300]}"
+            )
+        if resp.status_code >= 400:
+            raise _NonRetryableLLMError(
+                f"Gemini API HTTP {resp.status_code} ({model}): {resp.text[:300]}"
+            )
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise LLMError(f"Unexpected Gemini JSON envelope type: {type(data).__name__}")
+        return data
 
     def _send_request(
         self,

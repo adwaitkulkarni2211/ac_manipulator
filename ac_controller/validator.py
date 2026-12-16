@@ -2,29 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from typing import Any
 
 from .client import ACState
 from .dps import DP_BY_CODE
-from .planner import (
-    ACCommandPlan,
-    PlannedCommand,
-    VALID_ACTIONS,
-    VALID_PLAN_STATUSES,
-    resolve_timezone,
-)
+from .planner import ACCommandPlan, VALID_PLAN_STATUSES
+
+logger = logging.getLogger("ac_controller.validator")
 
 MIN_COUNT_OFF_MINUTES = 30
 POST_ON_CL_WINDOW_SECONDS = 16
-_IMMEDIATE_PAST_GRACE_SECONDS = 120
+POST_WAKE_BUFFER_SECONDS = 80
 
-_TURN_ON_DP_PARAMS = frozenset({"temp_set", "mode", "windspeed", "digit_light", "xled", "mute"})
-_TURN_ON_PARAMS = _TURN_ON_DP_PARAMS | frozenset({"louver_steps"})
-_TURN_OFF_PARAMS = frozenset({"keep_leds_off"})
-_STEP_LOUVER_PARAMS = frozenset({"louver_steps"})
-_SET_PROPERTIES_FORBIDDEN_PARAMS = frozenset({"Power", "louver_steps", "keep_leds_off", "step"})
+_STANDBY_ALLOWED_DPS = frozenset({"Power", "digit_light", "count_on", "temp_unit", "clear_power_consum"})
 
 
 class PlanValidationError(ValueError):
@@ -43,26 +35,6 @@ class ValidatedPlan:
     warnings: tuple[str, ...] = ()
 
 
-def _parse_iso_aware(ts: str, phase: int) -> datetime | None:
-    try:
-        dt = datetime.fromisoformat(ts)
-    except ValueError:
-        return None
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        return None
-    return dt
-
-
-def _coerce_positive_int(val: Any, name: str, phase: int, errors: list[str]) -> int | None:
-    if isinstance(val, bool) or not isinstance(val, int):
-        errors.append(f"Phase {phase}: '{name}' must be an integer, got {val!r}.")
-        return None
-    if val < 1:
-        errors.append(f"Phase {phase}: '{name}' must be >= 1, got {val}.")
-        return None
-    return val
-
-
 def _validate_dp_param(code: str, value: Any, phase: int, errors: list[str]) -> Any:
     spec = DP_BY_CODE.get(code)
     if spec is None:
@@ -75,116 +47,51 @@ def _validate_dp_param(code: str, value: Any, phase: int, errors: list[str]) -> 
         return None
 
 
-def _validate_command_params(cmd: PlannedCommand, errors: list[str]) -> dict[str, Any]:
-    params = cmd.params
-    coerced: dict[str, Any] = {}
-
-    if cmd.action == "turn_on":
-        for key, val in params.items():
-            if key not in _TURN_ON_PARAMS:
-                errors.append(f"Phase {cmd.phase}: unsupported turn_on param {key!r}.")
-                continue
-            if key == "louver_steps":
-                parsed = _coerce_positive_int(val, "louver_steps", cmd.phase, errors)
-                if parsed is not None:
-                    coerced[key] = parsed
-            else:
-                res = _validate_dp_param(key, val, cmd.phase, errors)
-                if res is not None:
-                    coerced[key] = res
-        return coerced
-
-    if cmd.action == "turn_off":
-        for key, val in params.items():
-            if key not in _TURN_OFF_PARAMS:
-                errors.append(f"Phase {cmd.phase}: unsupported turn_off param {key!r}.")
-                continue
-            if not isinstance(val, bool):
-                errors.append(f"Phase {cmd.phase}: 'keep_leds_off' must be a boolean, got {val!r}.")
-                continue
-            coerced[key] = val
-        return coerced
-
-    if cmd.action == "step_louver":
-        if "louver_steps" not in params:
-            errors.append(f"Phase {cmd.phase}: step_louver requires 'louver_steps'.")
-        for key, val in params.items():
-            if key not in _STEP_LOUVER_PARAMS:
-                errors.append(f"Phase {cmd.phase}: unsupported step_louver param {key!r}.")
-                continue
-            parsed = _coerce_positive_int(val, "louver_steps", cmd.phase, errors)
-            if parsed is not None:
-                coerced[key] = parsed
-        return coerced
-
-    if cmd.action == "set_properties":
-        if not params:
-            errors.append(f"Phase {cmd.phase}: set_properties requires at least one DP parameter.")
-            return coerced
-        for key, val in params.items():
-            if key in _SET_PROPERTIES_FORBIDDEN_PARAMS:
-                errors.append(
-                    f"Phase {cmd.phase}: '{key}' is not allowed in set_properties; use turn_on/turn_off/step_louver."
-                )
-                continue
-            res = _validate_dp_param(key, val, cmd.phase, errors)
-            if res is not None:
-                coerced[key] = res
-        return coerced
-
-    errors.append(f"Phase {cmd.phase}: unsupported action {cmd.action!r}.")
-    return coerced
-
-
 def validate_plan(
     plan: ACCommandPlan,
     *,
-    now: datetime | None = None,
     initial_state: ACState | None = None,
-    tz_name: str | None = None,
 ) -> ValidatedPlan:
-    """Validate an ACCommandPlan against DP bounds, timer exclusivity, CL window, and beep rules."""
+    """Validate an ACCommandPlan against DP bounds, standby rules, timer exclusivity, and wake buffers."""
     errors: list[str] = []
     warnings: list[str] = []
 
     if plan.status not in VALID_PLAN_STATUSES:
         errors.append(f"Invalid plan status {plan.status!r}; expected one of {VALID_PLAN_STATUSES}.")
+        logger.error("Plan validation failed: %s", "; ".join(errors))
         raise PlanValidationError(errors)
 
     if plan.status != "ok":
         if plan.commands:
             errors.append(f"Plan with status {plan.status!r} must have no commands.")
+            logger.error("Plan validation failed: %s", "; ".join(errors))
             raise PlanValidationError(errors)
+        logger.info("Validated non-executable plan: status=%s", plan.status)
         return ValidatedPlan(plan=plan, warnings=())
 
     if not plan.commands:
         errors.append("Plan with status 'ok' must contain at least one command.")
+        logger.error("Plan validation failed: %s", "; ".join(errors))
         raise PlanValidationError(errors)
 
-    tz = resolve_timezone(tz_name)
-    ref_now = (
-        now.astimezone(tz)
-        if (now is not None and now.tzinfo is not None)
-        else (now.replace(tzinfo=tz) if now is not None else datetime.now(tz))
-    )
-
-    # Simulated hardware state across the timeline.
+    # Simulated hardware state across cumulative relative delay_s timeline.
     sim_power: bool | None = initial_state.power if initial_state is not None else None
     sim_digit_light: bool | None = initial_state.digit_light if initial_state is not None else None
-    active_count_off_at: datetime | None = (
-        ref_now + timedelta(minutes=initial_state.count_off_min)
+    active_count_off_s: int | None = (
+        initial_state.count_off_min * 60
         if (initial_state is not None and initial_state.count_off_min)
         else None
     )
-    active_count_on_at: datetime | None = (
-        ref_now + timedelta(minutes=initial_state.count_on_min)
+    active_count_on_s: int | None = (
+        initial_state.count_on_min * 60
         if (initial_state is not None and initial_state.count_on_min)
         else None
     )
-    last_wake_at: datetime | None = None
+    last_wake_s: int | None = None
+    last_wake_source: str | None = None
 
     prev_phase: int | None = None
-    prev_dt: datetime | None = None
+    elapsed_s = 0
 
     for cmd in plan.commands:
         if cmd.phase < 1:
@@ -193,60 +100,63 @@ def validate_plan(
             errors.append(f"Phase {cmd.phase}: phases must be strictly increasing (after {prev_phase}).")
         prev_phase = cmd.phase
 
-        if cmd.action not in VALID_ACTIONS:
-            errors.append(f"Phase {cmd.phase}: invalid action {cmd.action!r}.")
+        if isinstance(cmd.delay_s, bool) or not isinstance(cmd.delay_s, int) or cmd.delay_s < 0:
+            errors.append(f"Phase {cmd.phase}: delay_s must be an integer >= 0, got {cmd.delay_s!r}.")
             continue
 
-        dt = _parse_iso_aware(cmd.execute_at, cmd.phase)
-        if dt is None:
-            errors.append(
-                f"Phase {cmd.phase}: execute_at {cmd.execute_at!r} must be an ISO-8601 timestamp with timezone offset."
-            )
-            continue
+        elapsed_s += cmd.delay_s
 
-        if prev_dt is not None:
-            if dt < prev_dt:
-                errors.append(
-                    f"Phase {cmd.phase}: execute_at ({dt.isoformat()}) is earlier than previous phase ({prev_dt.isoformat()})."
-                )
-            elif dt == prev_dt:
-                warnings.append(
-                    f"Phase {cmd.phase}: shares exact timestamp {dt.isoformat()} with the previous phase; consider staggering or merging."
-                )
-        prev_dt = dt
-
-        if cmd.immediate:
-            if dt < ref_now - timedelta(seconds=_IMMEDIATE_PAST_GRACE_SECONDS):
-                errors.append(
-                    f"Phase {cmd.phase}: immediate command timestamp ({dt.isoformat()}) is in the past relative to {ref_now.isoformat()}."
-                )
-        else:
-            if dt <= ref_now - timedelta(seconds=5):
-                errors.append(
-                    f"Phase {cmd.phase}: scheduled timestamp ({dt.isoformat()}) is in the past relative to {ref_now.isoformat()}."
-                )
-
-        # Advance simulated timer completions that occurred before or at `dt`.
-        if active_count_off_at is not None and dt >= active_count_off_at:
+        # Advance simulated timer completions that occurred before or at `elapsed_s`.
+        if active_count_off_s is not None and elapsed_s >= active_count_off_s:
             sim_power = False
             sim_digit_light = True  # count_off expiry resets digit_light=True in firmware
-            active_count_off_at = None
-            last_wake_at = None
-        if active_count_on_at is not None and dt >= active_count_on_at:
+            active_count_off_s = None
+            last_wake_s = None
+            last_wake_source = None
+        if active_count_on_s is not None and elapsed_s >= active_count_on_s:
             sim_power = True
             sim_digit_light = True  # count_on wake resets digit_light=True in firmware
-            last_wake_at = active_count_on_at
-            active_count_on_at = None
+            last_wake_s = active_count_on_s
+            last_wake_source = "count_on"
+            active_count_on_s = None
 
-        coerced = _validate_command_params(cmd, errors)
+        if not cmd.params:
+            errors.append(f"Phase {cmd.phase}: params must contain at least one DP parameter.")
+            continue
+
+        coerced: dict[str, Any] = {}
+        for key, val in cmd.params.items():
+            res = _validate_dp_param(key, val, cmd.phase, errors)
+            if res is not None:
+                coerced[key] = res
+
+        count_on_val = coerced.get("count_on")
+        count_off_val = coerced.get("count_off")
+        power_val = coerced.get("Power")
+
+        # Determine effective power state for standby DP restriction check.
+        if power_val is True:
+            effective_power: bool | None = True
+        elif power_val is False:
+            effective_power = False
+        else:
+            effective_power = sim_power
+
+        # Reject operating DPs when AC is in standby (Power=False) or arming count_on without Power=True.
+        in_standby = effective_power is False or (count_on_val is not None and count_on_val > 0)
+        if in_standby and power_val is not True:
+            disallowed = [k for k in coerced if k not in _STANDBY_ALLOWED_DPS]
+            if disallowed:
+                errors.append(
+                    f"Phase {cmd.phase}: operating settings {disallowed} are ignored in standby (Power=False); "
+                    "send them with Power=True or in a phase after wake completes (count_on * 60 + 80s)."
+                )
 
         # Enforce count_off >= 30 (unless clearing with 0) and timer exclusivity.
-        count_on_val = coerced.get("count_on") if cmd.action == "set_properties" else None
-        count_off_val = coerced.get("count_off") if cmd.action == "set_properties" else None
-
         if count_off_val is not None and 0 < count_off_val < MIN_COUNT_OFF_MINUTES:
             errors.append(
-                f"Phase {cmd.phase}: count_off={count_off_val} is rejected by AC firmware (minimum {MIN_COUNT_OFF_MINUTES} min; use a scheduled turn_off phase for shorter delays)."
+                f"Phase {cmd.phase}: count_off={count_off_val} is rejected by AC firmware "
+                f"(minimum {MIN_COUNT_OFF_MINUTES} min; schedule Power=False with delay_s for shorter delays)."
             )
 
         if count_on_val is not None and count_on_val > 0 and count_off_val is not None and count_off_val > 0:
@@ -255,35 +165,43 @@ def validate_plan(
             )
 
         if count_on_val is not None and count_on_val > 0:
-            if active_count_off_at is not None and dt < active_count_off_at:
+            if active_count_off_s is not None and elapsed_s < active_count_off_s:
                 errors.append(
-                    f"Phase {cmd.phase}: cannot arm count_on={count_on_val} while count_off is still active until {active_count_off_at.isoformat()}."
+                    f"Phase {cmd.phase}: cannot arm count_on={count_on_val} at t={elapsed_s}s while count_off is still active until t={active_count_off_s}s."
                 )
-            if sim_power is True:
+            if effective_power is True:
                 errors.append(
-                    f"Phase {cmd.phase}: cannot arm count_on={count_on_val} while AC power is already ON."
+                    f"Phase {cmd.phase}: cannot arm count_on={count_on_val} while AC power is ON."
                 )
 
         if count_off_val is not None and count_off_val > 0:
-            if active_count_on_at is not None and dt < active_count_on_at:
+            if active_count_on_s is not None and elapsed_s < active_count_on_s:
                 errors.append(
-                    f"Phase {cmd.phase}: cannot arm count_off={count_off_val} while count_on is still active until {active_count_on_at.isoformat()}."
+                    f"Phase {cmd.phase}: cannot arm count_off={count_off_val} at t={elapsed_s}s while count_on is still active until t={active_count_on_s}s."
                 )
-            if sim_power is False:
+            if effective_power is False:
                 errors.append(
                     f"Phase {cmd.phase}: cannot arm count_off={count_off_val} while AC power is OFF."
                 )
 
-        # Enforce 16s "CL" startup window after count_on wake before blanking digit_light.
-        if (
-            cmd.action == "set_properties"
-            and coerced.get("digit_light") is False
-            and last_wake_at is not None
-            and last_wake_at <= dt < last_wake_at + timedelta(seconds=POST_ON_CL_WINDOW_SECONDS)
-        ):
-            errors.append(
-                f"Phase {cmd.phase}: digit_light=False at {dt.isoformat()} falls inside the {POST_ON_CL_WINDOW_SECONDS}s 'CL' startup window after wake ({last_wake_at.isoformat()})."
+        # Enforce post-wake startup window before blanking digit_light.
+        if power_val is True:
+            sim_power = True
+            sim_digit_light = True  # Firmware resets digit_light=True and shows "CL" for 16s
+            last_wake_s = elapsed_s
+            last_wake_source = "power_on"
+            active_count_off_s = None
+            active_count_on_s = None
+
+        if coerced.get("digit_light") is False and last_wake_s is not None:
+            required_buffer = (
+                POST_WAKE_BUFFER_SECONDS if last_wake_source == "count_on" else POST_ON_CL_WINDOW_SECONDS
             )
+            if elapsed_s < last_wake_s + required_buffer:
+                errors.append(
+                    f"Phase {cmd.phase}: digit_light=False at t={elapsed_s}s falls inside the "
+                    f"{required_buffer}s post-wake 'CL' startup window after wake at t={last_wake_s}s."
+                )
 
         # Enforce beep-minimizing digit_light=False ordering before arming timers.
         arming_timer = (count_on_val is not None and count_on_val > 0) or (
@@ -296,39 +214,38 @@ def validate_plan(
                     f"Phase {cmd.phase}: digit_light is ON (or reset by power transition); send digit_light=False before arming a timer to keep it silent."
                 )
 
-        # Update simulated state after this command executes.
-        if cmd.action == "turn_on":
-            sim_power = True
-            # CarrierAC.turn_on defaults digit_light=False (applied after 16s delay).
-            led_opt = coerced.get("digit_light", False)
-            sim_digit_light = True if led_opt is None else bool(led_opt)
-            active_count_off_at = None
-            active_count_on_at = None
-            last_wake_at = None
-        elif cmd.action == "turn_off":
+        # Update simulated state after this phase executes.
+        if power_val is False:
             sim_power = False
-            keep_off = coerced.get("keep_leds_off", True)
-            sim_digit_light = False if keep_off else True
-            active_count_off_at = None
-            active_count_on_at = None
-            last_wake_at = None
-        elif cmd.action == "set_properties":
-            if "digit_light" in coerced:
-                if coerced["digit_light"] is False and sim_digit_light is False:
-                    warnings.append(
-                        f"Phase {cmd.phase}: digit_light is already False; re-sending digit_light=False may cause an extra beep."
-                    )
-                sim_digit_light = coerced["digit_light"]
-            if count_off_val is not None:
-                active_count_off_at = (
-                    dt + timedelta(minutes=count_off_val) if count_off_val > 0 else None
+            sim_digit_light = True  # Power-off transition resets digit_light=True in firmware
+            active_count_off_s = None
+            active_count_on_s = None
+            last_wake_s = None
+            last_wake_source = None
+
+        if "digit_light" in coerced and power_val is None:
+            if coerced["digit_light"] is False and sim_digit_light is False:
+                warn_msg = (
+                    f"Phase {cmd.phase}: digit_light is already False; re-sending digit_light=False may cause an extra beep."
                 )
-            if count_on_val is not None:
-                active_count_on_at = (
-                    dt + timedelta(minutes=count_on_val) if count_on_val > 0 else None
-                )
+                warnings.append(warn_msg)
+                logger.warning(warn_msg)
+            sim_digit_light = coerced["digit_light"]
+
+        if count_off_val is not None:
+            active_count_off_s = (elapsed_s + count_off_val * 60) if count_off_val > 0 else None
+        if count_on_val is not None:
+            active_count_on_s = (elapsed_s + count_on_val * 60) if count_on_val > 0 else None
 
     if errors:
+        logger.error("Plan validation failed (%d error(s)): %s", len(errors), "; ".join(errors))
         raise PlanValidationError(errors)
 
+    logger.info(
+        "Validated AC plan: status=%s phases=%d total_delay_s=%d warnings=%d",
+        plan.status,
+        len(plan.commands),
+        elapsed_s,
+        len(warnings),
+    )
     return ValidatedPlan(plan=plan, warnings=tuple(warnings))

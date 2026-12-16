@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import json
-import os
+import logging
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .client import ACState
+from .config import get_config
 from .llm import GeminiProvider, LLMError, LLMProvider
+
+logger = logging.getLogger("ac_controller.planner")
 
 DEFAULT_TIMEZONE = "Asia/Kolkata"
 VALID_PLAN_STATUSES = ("ok", "clarification_needed", "unsupported")
-VALID_ACTIONS = ("turn_on", "turn_off", "set_properties", "step_louver")
 
 COMMAND_PLAN_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
@@ -30,7 +32,7 @@ COMMAND_PLAN_SCHEMA: dict[str, Any] = {
         },
         "commands": {
             "type": "ARRAY",
-            "description": "Ordered sequence of AC commands. Empty when status is not ok.",
+            "description": "Ordered sequence of atomic DP phases. Empty when status is not ok.",
             "items": {
                 "type": "OBJECT",
                 "properties": {
@@ -38,18 +40,9 @@ COMMAND_PLAN_SCHEMA: dict[str, Any] = {
                         "type": "INTEGER",
                         "description": "1-based sequential phase number.",
                     },
-                    "action": {
-                        "type": "STRING",
-                        "enum": list(VALID_ACTIONS),
-                        "description": "Controller operation to execute.",
-                    },
-                    "immediate": {
-                        "type": "BOOLEAN",
-                        "description": "True if executed immediately; False if scheduled for execute_at.",
-                    },
-                    "execute_at": {
-                        "type": "STRING",
-                        "description": "ISO-8601 local timestamp with timezone offset (e.g. 2026-12-05T23:30:00+05:30).",
+                    "delay_s": {
+                        "type": "INTEGER",
+                        "description": "Non-negative integer seconds to wait before executing this phase (from now for Phase 1, or from Phase N-1 completion for Phase N).",
                     },
                     "note": {
                         "type": "STRING",
@@ -57,7 +50,7 @@ COMMAND_PLAN_SCHEMA: dict[str, Any] = {
                     },
                     "params": {
                         "type": "OBJECT",
-                        "description": "Parameters for this command (only include fields relevant to this action).",
+                        "description": "Atomic writable Tuya DP properties to issue in this phase.",
                         "properties": {
                             "Power": {"type": "BOOLEAN"},
                             "temp_set": {"type": "INTEGER"},
@@ -88,42 +81,22 @@ COMMAND_PLAN_SCHEMA: dict[str, Any] = {
                             },
                             "count_on": {"type": "INTEGER"},
                             "count_off": {"type": "INTEGER"},
-                            "louver_steps": {"type": "INTEGER"},
-                            "keep_leds_off": {"type": "BOOLEAN"},
+                            "step": {"type": "BOOLEAN"},
                         },
                     },
                 },
-                "required": ["phase", "action", "immediate", "execute_at", "params"],
+                "required": ["phase", "delay_s", "params"],
             },
         },
     },
     "required": ["status", "summary", "commands"],
 }
 
-_SYSTEM_PROMPT = """You translate plain-English Carrier AC requests into a JSON command plan.
-
-Capabilities & params:
-- turn_on: params may include temp_set (17..30 C), mode (auto|cold|hot|wet|wind), windspeed (1=low|2=med|3=high|4=auto), digit_light (default false), mute, louver_steps (>=1).
-- turn_off: params may include keep_leds_off (default true).
-- set_properties: silent DP updates when Power does not change; params may include temp_set, mode, windspeed, digit_light, mute, turbo, eco, sleep, flexicool (FC0..FC5), vertical_shake ("0"|"1"), horizontal_shake ("0"|"1"), count_on (1..1440 min), count_off (30..1440 min, or 0 to clear).
-- step_louver: params must include louver_steps (>=1).
-
-Hardware rules:
-1. count_off only works for >=30 minutes. For off-delays <30 min, schedule a future turn_off phase instead.
-2. count_on and count_off share one timer slot: NEVER set both in the same phase or arm count_on before an active count_off has powered the AC off.
-3. Prefer silent hardware timers (count_off >=30m, count_on) over loud Power toggles when possible:
-   - After count_off expires, the AC turns off and resets digit_light=true; schedule digit_light=false ~1 min after expiry (or right before arming count_on).
-   - Before arming count_on, ensure digit_light=false so arming is silent.
-   - count_on powers on silently with digit_light=true and a ~15s "CL" startup window; schedule set_properties {digit_light: false} 20s after wake time.
-4. Use local ISO-8601 timestamps with timezone offset. Roll clock times to tomorrow if already passed.
-5. Only include AC settings (temp_set, mode, windspeed, mute, etc.) that the user explicitly requested; do not invent unrequested defaults.
-6. Give every phase a unique execute_at timestamp (stagger dependent steps by ~5s, e.g. digit_light=false at +20s after wake, then count_off at +25s).
-7. If the request is ambiguous (e.g. missing AM/PM) or unsupported, return status="clarification_needed" or "unsupported" with commands=[]."""
-
 
 def resolve_timezone(tz_name: str | None = None) -> tzinfo:
     """Resolve an IANA timezone name with a safe Windows fallback for Asia/Kolkata/UTC."""
-    name = (tz_name or os.getenv("AC_TIMEZONE", DEFAULT_TIMEZONE)).strip() or DEFAULT_TIMEZONE
+    raw_tz = tz_name if tz_name is not None else get_config().get("planner", {}).get("timezone", DEFAULT_TIMEZONE)
+    name = str(raw_tz).strip() or DEFAULT_TIMEZONE
     try:
         return ZoneInfo(name)
     except ZoneInfoNotFoundError:
@@ -182,12 +155,10 @@ def build_user_prompt(
 
 @dataclass(frozen=True)
 class PlannedCommand:
-    """Single command phase returned by the LLM planner."""
+    """Single atomic DP command phase returned by the LLM planner."""
 
     phase: int
-    action: str
-    immediate: bool
-    execute_at: str
+    delay_s: int
     params: dict[str, Any] = field(default_factory=dict)
     note: str = ""
 
@@ -203,17 +174,22 @@ class PlannedCommand:
         else:
             raise LLMError(f"Command params must be an object, got {type(raw_params).__name__}.")
 
-        for key in ("phase", "action", "immediate", "execute_at"):
+        for key in ("phase", "delay_s"):
             if key not in data:
                 raise LLMError(f"Command entry missing required key {key!r}.")
 
+        raw_phase = data["phase"]
+        raw_delay = data["delay_s"]
+        if isinstance(raw_phase, bool) or not isinstance(raw_phase, int):
+            raise LLMError(f"Command 'phase' must be an integer, got {raw_phase!r}.")
+        if isinstance(raw_delay, bool) or not isinstance(raw_delay, int):
+            raise LLMError(f"Command 'delay_s' must be an integer, got {raw_delay!r}.")
+
         return cls(
-            phase=int(data["phase"]),
-            action=str(data["action"]),
-            immediate=bool(data["immediate"]),
-            execute_at=str(data["execute_at"]),
+            phase=raw_phase,
+            delay_s=raw_delay,
             params=params,
-            note=str(data.get("note", "")),
+            note=str(data.get("note") or ""),
         )
 
 
@@ -255,14 +231,16 @@ class ACPlanner:
         provider: LLMProvider | None = None,
         *,
         tz_name: str | None = None,
+        system_prompt: str | None = None,
     ) -> None:
         self._provider = provider
         self.tz_name = tz_name
+        self.system_prompt = system_prompt
 
     def _get_provider(self) -> LLMProvider:
-        if self._provider is None:
-            self._provider = GeminiProvider()
-        return self._provider
+        if self._provider is not None:
+            return self._provider
+        return GeminiProvider()
 
     def plan(
         self,
@@ -272,15 +250,20 @@ class ACPlanner:
         state: ACState | None = None,
     ) -> ACCommandPlan:
         """Send a plain-English request to the LLM and return the parsed command set."""
+        planner_cfg = get_config()["planner"] if (self.tz_name is None or self.system_prompt is None) else {}
+        tz_name = self.tz_name if self.tz_name is not None else str(planner_cfg["timezone"]).strip()
+        system_prompt = self.system_prompt if self.system_prompt is not None else str(planner_cfg["system_prompt"]).strip()
         user_prompt = build_user_prompt(
             user_text,
             now=now,
-            tz_name=self.tz_name,
+            tz_name=tz_name,
             state=state,
         )
+        logger.info("Sending planner prompt: %s", user_prompt)
         raw = self._get_provider().generate_json(
-            system_prompt=_SYSTEM_PROMPT,
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
             response_schema=COMMAND_PLAN_SCHEMA,
         )
+        logger.info("Parsed LLM plan JSON: %s", json.dumps(raw, indent=2))
         return ACCommandPlan.from_dict(raw)

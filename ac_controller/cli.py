@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
-from .client import CarrierAC
+from .client import CarrierAC, CarrierACError
 from .dps import DP_SPECS
-from .planner import ACPlanner
-from .validator import validate_plan
+from .executor import PhaseRunner, RecordingScheduler
+from .planner import ACCommandPlan, ACPlanner
+from .validator import PlanValidationError, validate_plan
+
+logger = logging.getLogger("ac_controller.cli")
 
 
 def _parse_kv_pairs(pairs: list[str]) -> dict[str, Any]:
@@ -32,24 +37,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output JSON.",
     )
 
-    parser = argparse.ArgumentParser(description="Control Carrier CMI AC via Tuya Cloud.")
+    parser = argparse.ArgumentParser(
+        description="Stateless CLI for Carrier CMI AC via Tuya Cloud (use `plan` for timed multi-phase sequences)."
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status", parents=[sub_common], help="Read current AC state.")
     sub.add_parser("list-dps", parents=[sub_common], help="List all supported hardware Data Points.")
 
-    p_on = sub.add_parser("on", parents=[sub_common], help="Turn the AC ON.")
+    p_on = sub.add_parser(
+        "on",
+        parents=[sub_common],
+        help="Send a single-shot Power=True command (does not sleep 16s to blank digit_light; run `set digit_light=false` afterward or use `plan`).",
+    )
     p_on.add_argument("--temp", type=int, help="Target temperature (17-30 C).")
     p_on.add_argument("--mode", choices=("auto", "cold", "hot", "wet", "wind"))
     p_on.add_argument("--fan", choices=("1", "2", "3", "4"), help="1=low, 2=med, 3=high, 4=auto")
-    p_on.add_argument("--louver-steps", type=int, default=0, help="Pulse louver step N times.")
-    p_on.add_argument(
-        "--led",
-        dest="digit_light",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Turn main digit LED on/off (default: off).",
-    )
     p_on.add_argument(
         "--xled",
         dest="xled",
@@ -64,24 +67,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Set mute / ultra-quiet mode.",
     )
-    p_on.add_argument(
-        "--delay",
-        type=float,
-        default=16.0,
-        help="Post-on delay in seconds before sending display/LED command (default: 16.0).",
+
+    sub.add_parser(
+        "off",
+        parents=[sub_common],
+        help="Send a single-shot Power=False command (does not sleep to blank standby LED; run `set digit_light=false` afterward or use `plan`).",
     )
 
-    p_off = sub.add_parser("off", parents=[sub_common], help="Turn the AC OFF.")
-    p_off.add_argument(
-        "--keep-leds-off",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Send post-off digit_light=False in standby to keep Wi-Fi LED off (default: true).",
+    sub.add_parser(
+        "step",
+        parents=[sub_common],
+        help="Send a single louver step pulse (step=True).",
     )
-    p_off.add_argument("--delay", type=float, default=2.0, help="Post-off delay in seconds.")
-
-    p_step = sub.add_parser("step", parents=[sub_common], help="Pulse the louver step control.")
-    p_step.add_argument("--count", type=int, default=1, help="Number of louver steps.")
 
     p_set = sub.add_parser("set", parents=[sub_common], help="Set arbitrary DP key=value pairs.")
     p_set.add_argument("items", nargs="+", help="Pairs like digit_light=false temp_set=24")
@@ -89,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan = sub.add_parser(
         "plan",
         parents=[sub_common],
-        help="Convert a plain-English request into a structured AC command plan via Gemini.",
+        help="Convert a plain-English request into a relative-delay AC phase plan via Gemini.",
     )
     p_plan.add_argument("prompt", help="Plain-English instruction, e.g. 'turn off in 30 mins'.")
     p_plan.add_argument(
@@ -103,11 +100,31 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Validate the generated plan against AC hardware rules (default: true).",
     )
+    p_plan.add_argument(
+        "--execute",
+        action="store_true",
+        help="Start the plan via PhaseRunner (executes Phase 1 if delay_s=0 and records the next scheduled phase).",
+    )
+
+    p_run = sub.add_parser(
+        "run-phase",
+        parents=[sub_common],
+        help="Execute one phase from a saved plan JSON file via PhaseRunner (for local testing).",
+    )
+    p_run.add_argument("plan_file", help="Path to plan JSON file (or '-' for stdin).")
+    p_run.add_argument("--phase", type=int, required=True, help="1-based phase number to execute.")
+    p_run.add_argument("--plan-id", default="local-cli", help="Plan identifier for logs/scheduler.")
+    p_run.add_argument("--attempt", type=int, default=1, help="1-based attempt counter (default: 1).")
 
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -135,13 +152,56 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "plan":
-        state = CarrierAC().get_status() if args.with_state else None
+        if args.execute and not args.validate:
+            parser.error("--execute cannot be combined with --no-validate.")
+        ac = CarrierAC() if (args.with_state or args.execute) else None
+        state = ac.get_status() if (args.with_state and ac is not None) else None
         plan = ACPlanner().plan(args.prompt, state=state)
         warnings: tuple[str, ...] = ()
+        validated = None
         if args.validate:
-            validated = validate_plan(plan, initial_state=state)
+            try:
+                validated = validate_plan(plan, initial_state=state)
+            except PlanValidationError as exc:
+                logger.error(
+                    "Plan validation failed.\nFull LLM response:\n%s\nValidation errors:\n- %s",
+                    json.dumps(plan.to_dict(), indent=2),
+                    "\n- ".join(exc.errors),
+                )
+                return 1
             plan = validated.plan
             warnings = validated.warnings
+
+        if args.execute and validated is not None:
+            assert ac is not None
+            scheduler = RecordingScheduler()
+            runner = PhaseRunner(ac, scheduler)
+            try:
+                start_res = runner.start_plan(validated)
+            except CarrierACError as exc:
+                logger.error("Plan execution failed: %s", exc)
+                return 1
+
+            if args.json:
+                payload = start_res.to_dict()
+                payload["scheduled"] = [item.to_dict() for item in scheduler.scheduled]
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"[{start_res.status}] {start_res.summary} (plan_id={start_res.plan_id})")
+                if start_res.executed is not None:
+                    print(
+                        f"  Phase {start_res.executed.phase} [{start_res.executed.status}]: "
+                        f"{json.dumps(start_res.executed.params)}"
+                    )
+                for item in scheduler.scheduled:
+                    print(
+                        f"  Scheduled Phase {item.phase.phase} [in {item.delay_s}s, attempt {item.attempt}] "
+                        f"{json.dumps(item.phase.params)}"
+                    )
+                for warn in start_res.warnings:
+                    print(f"  Warning: {warn}")
+            return 0
+
         if args.json:
             out = plan.to_dict()
             if args.validate:
@@ -151,11 +211,35 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"[{plan.status}] {plan.summary}")
             for cmd in plan.commands:
-                timing = "now" if cmd.immediate else cmd.execute_at
                 note_suffix = f" ({cmd.note})" if cmd.note else ""
-                print(f"  Phase {cmd.phase} [{timing}] {cmd.action} {json.dumps(cmd.params)}{note_suffix}")
+                print(f"  Phase {cmd.phase} [+{cmd.delay_s}s] {json.dumps(cmd.params)}{note_suffix}")
             for warn in warnings:
                 print(f"  Warning: {warn}")
+        return 0
+
+    if args.command == "run-phase":
+        raw_text = sys.stdin.read() if args.plan_file == "-" else Path(args.plan_file).read_text(encoding="utf-8")
+        plan = ACCommandPlan.from_dict(json.loads(raw_text))
+        ac = CarrierAC()
+        scheduler = RecordingScheduler()
+        runner = PhaseRunner(ac, scheduler)
+        try:
+            res = runner.run_phase(args.plan_id, plan, phase_number=args.phase, attempt=args.attempt)
+        except CarrierACError as exc:
+            logger.error("Phase execution failed: %s", exc)
+            return 1
+
+        if args.json:
+            payload = res.to_dict()
+            payload["scheduled"] = [item.to_dict() for item in scheduler.scheduled]
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Phase {res.phase} [{res.status}] (plan_id={res.plan_id}, attempt={res.attempt})")
+            for item in scheduler.scheduled:
+                print(
+                    f"  Scheduled Phase {item.phase.phase} [in {item.delay_s}s, attempt {item.attempt}] "
+                    f"{json.dumps(item.phase.params)}"
+                )
         return 0
 
     ac = CarrierAC()
@@ -175,27 +259,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "on":
-        res = ac.turn_on(
+        res = ac.set_state(
+            power=True,
             temp_c=args.temp,
             mode=args.mode,
             fan_speed=args.fan,
-            digit_light=args.digit_light,
             xled=args.xled,
             mute=args.mute,
-            louver_steps=args.louver_steps,
-            post_on_delay_s=args.delay,
         )
-        print(json.dumps(res, indent=2) if args.json else "AC turned ON.")
+        print(json.dumps(res, indent=2) if args.json else "AC turned ON (single-shot).")
         return 0
 
     if args.command == "off":
-        res = ac.turn_off(keep_leds_off=args.keep_leds_off, post_off_delay_s=args.delay)
-        print(json.dumps(res, indent=2) if args.json else "AC turned OFF.")
+        res = ac.set_state(power=False)
+        print(json.dumps(res, indent=2) if args.json else "AC turned OFF (single-shot).")
         return 0
 
     if args.command == "step":
-        ac.step_louver(steps=args.count)
-        print(json.dumps({"steps": args.count}) if args.json else f"Stepped louver {args.count}x.")
+        res = ac.set_properties({"step": True})
+        print(json.dumps(res, indent=2) if args.json else "Stepped louver 1x.")
         return 0
 
     if args.command == "set":

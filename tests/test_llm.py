@@ -83,14 +83,13 @@ class GeminiProviderTests(unittest.TestCase):
                     response_schema=COMMAND_PLAN_SCHEMA,
                 )
 
-    def test_retries_on_429_and_succeeds(self) -> None:
-        calls = 0
+    def test_429_fails_over_immediately_to_fallback_model(self) -> None:
+        urls: list[str] = []
 
-        def handler(_request: httpx.Request) -> httpx.Response:
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                return httpx.Response(429, headers={"Retry-After": "0"}, text="rate limited")
+        def handler(request: httpx.Request) -> httpx.Response:
+            urls.append(str(request.url))
+            if "gemini-3.8-flash" in str(request.url):
+                return httpx.Response(429, headers={"Retry-After": "60"}, text="rate limited")
             return httpx.Response(
                 200,
                 json=_gemini_response_payload({"status": "ok", "summary": "done", "commands": []}),
@@ -99,19 +98,23 @@ class GeminiProviderTests(unittest.TestCase):
         client = httpx.Client(transport=httpx.MockTransport(handler))
         provider = GeminiProvider(
             api_key="test-key",
-            retries=3,
-            backoff_s=0,
+            model="gemini-3.8-flash",
+            fallback_models=("gemini-3.6-flash",),
             http_client=client,
         )
-        res = provider.generate_json(
-            system_prompt="s",
-            user_prompt="u",
-            response_schema=COMMAND_PLAN_SCHEMA,
-        )
-        self.assertEqual(calls, 2)
+        with self.assertLogs("ac_controller.llm", level="WARNING") as logs:
+            res = provider.generate_json(
+                system_prompt="s",
+                user_prompt="u",
+                response_schema=COMMAND_PLAN_SCHEMA,
+            )
+        self.assertEqual(len(urls), 2)
+        self.assertTrue(urls[0].endswith("/gemini-3.8-flash:generateContent"))
+        self.assertTrue(urls[1].endswith("/gemini-3.6-flash:generateContent"))
         self.assertEqual(res["summary"], "done")
+        self.assertIn("failing over", "\n".join(logs.output))
 
-    def test_non_retryable_400_fails_immediately(self) -> None:
+    def test_non_retryable_400_fails_immediately_without_failover(self) -> None:
         calls = 0
 
         def handler(_request: httpx.Request) -> httpx.Response:
@@ -122,17 +125,38 @@ class GeminiProviderTests(unittest.TestCase):
         client = httpx.Client(transport=httpx.MockTransport(handler))
         provider = GeminiProvider(
             api_key="test-key",
-            retries=3,
-            backoff_s=0,
+            model="gemini-3.8-flash",
+            fallback_models=("gemini-3.6-flash",),
             http_client=client,
         )
-        with self.assertRaises(LLMError):
-            provider.generate_json(
-                system_prompt="s",
-                user_prompt="u",
-                response_schema=COMMAND_PLAN_SCHEMA,
-            )
+        with self.assertLogs("ac_controller.llm", level="ERROR"):
+            with self.assertRaises(LLMError):
+                provider.generate_json(
+                    system_prompt="s",
+                    user_prompt="u",
+                    response_schema=COMMAND_PLAN_SCHEMA,
+                )
         self.assertEqual(calls, 1)
+
+    def test_all_models_exhausted_logs_error_and_raises(self) -> None:
+        calls = 0
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(503, text="overloaded")
+
+        provider = GeminiProvider(
+            api_key="test-key",
+            model="gemini-3.8-flash",
+            fallback_models=("gemini-3.6-flash",),
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        with self.assertLogs("ac_controller.llm", level="ERROR") as logs:
+            with self.assertRaises(LLMError):
+                provider.generate_json(system_prompt="s", user_prompt="u", response_schema={})
+        self.assertEqual(calls, 2)
+        self.assertIn("All Gemini models", "\n".join(logs.output))
 
     def test_blocked_or_invalid_json_raises(self) -> None:
         def blocked_handler(_request: httpx.Request) -> httpx.Response:
@@ -187,8 +211,6 @@ class GeminiProviderTests(unittest.TestCase):
             api_key="test-key",
             model="gemini-3.8-flash",
             fallback_models=("gemini-3.6-flash",),
-            retries=2,
-            backoff_s=0,
             http_client=httpx.Client(transport=httpx.MockTransport(handler)),
         )
         res = provider.generate_json(
@@ -197,10 +219,9 @@ class GeminiProviderTests(unittest.TestCase):
             response_schema=COMMAND_PLAN_SCHEMA,
         )
         self.assertEqual(res["summary"], "fallback ok")
-        self.assertEqual(len(urls), 3)
+        self.assertEqual(len(urls), 2)
         self.assertTrue(urls[0].endswith("/gemini-3.8-flash:generateContent"))
-        self.assertTrue(urls[1].endswith("/gemini-3.8-flash:generateContent"))
-        self.assertTrue(urls[2].endswith("/gemini-3.6-flash:generateContent"))
+        self.assertTrue(urls[1].endswith("/gemini-3.6-flash:generateContent"))
 
 
 class PlannerTests(unittest.TestCase):
@@ -249,25 +270,19 @@ class PlannerTests(unittest.TestCase):
             "commands": [
                 {
                     "phase": 1,
-                    "action": "set_properties",
-                    "immediate": True,
-                    "execute_at": "2026-12-05T23:30:00+05:30",
+                    "delay_s": 0,
                     "note": "Arm 30m off-timer",
                     "params": {"count_off": 30},
                 },
                 {
                     "phase": 2,
-                    "action": "set_properties",
-                    "immediate": False,
-                    "execute_at": "2026-12-06T00:01:00+05:30",
+                    "delay_s": 1875,
                     "note": "Blank standby LED before arming wake",
                     "params": {"digit_light": False},
                 },
                 {
                     "phase": 3,
-                    "action": "set_properties",
-                    "immediate": False,
-                    "execute_at": "2026-12-06T00:01:05+05:30",
+                    "delay_s": 2,
                     "note": "Arm wake for 03:00",
                     "params": {"count_on": 179},
                 },
@@ -290,10 +305,18 @@ class PlannerTests(unittest.TestCase):
         self.assertIsInstance(plan, ACCommandPlan)
         self.assertEqual(plan.status, "ok")
         self.assertEqual(len(plan.commands), 3)
-        self.assertEqual(plan.commands[0].action, "set_properties")
+        self.assertEqual(plan.commands[0].delay_s, 0)
         self.assertEqual(plan.commands[0].params, {"count_off": 30})
-        self.assertFalse(plan.commands[1].immediate)
-        self.assertEqual(plan.commands[2].execute_at, "2026-12-06T00:01:05+05:30")
+        self.assertEqual(plan.commands[1].delay_s, 1875)
+        self.assertEqual(plan.commands[2].params, {"count_on": 179})
+
+        item_props = COMMAND_PLAN_SCHEMA["properties"]["commands"]["items"]["properties"]
+        self.assertIn("delay_s", item_props)
+        self.assertNotIn("action", item_props)
+        self.assertNotIn("immediate", item_props)
+        self.assertNotIn("execute_at", item_props)
+        self.assertIn("Power", item_props["params"]["properties"])
+        self.assertIn("step", item_props["params"]["properties"])
 
     def test_planner_rejects_malformed_plan(self) -> None:
         def handler(_request: httpx.Request) -> httpx.Response:
@@ -305,6 +328,22 @@ class PlannerTests(unittest.TestCase):
         )
         with self.assertRaises(LLMError):
             ACPlanner(provider=provider).plan("turn on")
+
+        bad_delay_cmd = {
+            "status": "ok",
+            "summary": "bad",
+            "commands": [{"phase": 1, "delay_s": True, "params": {"Power": True}}],
+        }
+        provider2 = GeminiProvider(
+            api_key="test-key",
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(200, json=_gemini_response_payload(bad_delay_cmd))
+                )
+            ),
+        )
+        with self.assertRaises(LLMError):
+            ACPlanner(provider=provider2).plan("turn on")
 
     def test_cli_plan_subcommand_parsing(self) -> None:
         parser = build_parser()

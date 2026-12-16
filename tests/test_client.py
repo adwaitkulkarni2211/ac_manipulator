@@ -6,7 +6,7 @@ import json
 import unittest
 from unittest.mock import MagicMock
 
-from ac_controller import ACState, CarrierAC, CarrierACError
+from ac_controller import ACState, CarrierAC, CarrierACError, DeviceOfflineError, RetryablePhaseError
 from ac_controller.cli import build_parser
 from ac_controller.dps import DP_BY_CODE
 
@@ -38,7 +38,7 @@ class DPSchemaTests(unittest.TestCase):
 
 
 class CarrierACClientTests(unittest.TestCase):
-    def test_cloud_get_status_and_issue_command(self) -> None:
+    def test_cloud_get_status_and_set_state_single_shot(self) -> None:
         mock_cloud = MagicMock()
         mock_cloud.cloudrequest.side_effect = [
             {"success": True, "result": {"is_online": True}},
@@ -58,7 +58,6 @@ class CarrierACClientTests(unittest.TestCase):
                 },
             },
             {"success": True, "result": {}},
-            {"success": True, "result": {}},
         ]
         ac = CarrierAC(
             device_id="dev123",
@@ -66,7 +65,10 @@ class CarrierACClientTests(unittest.TestCase):
             access_secret="sec",
             cloud_client=mock_cloud,
         )
-        state = ac.get_status()
+        with self.assertLogs("ac_controller.client", level="INFO") as logs:
+            state = ac.get_status()
+            ac.set_state(power=True, temp_c=25, mode="cold", fan_speed=3)
+
         self.assertIsInstance(state, ACState)
         self.assertTrue(state.online)
         self.assertFalse(state.power)
@@ -79,73 +81,86 @@ class CarrierACClientTests(unittest.TestCase):
             "/v2.0/cloud/thing/dev123/shadow/properties",
         )
 
-        ac.turn_on(temp_c=25, mode="cold", fan_speed=3, digit_light=False, post_on_delay_s=0)
-        first_issue = mock_cloud.cloudrequest.call_args_list[2]
-        self.assertEqual(first_issue.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
-        self.assertEqual(first_issue.kwargs["action"], "POST")
+        issue_call = mock_cloud.cloudrequest.call_args_list[2]
+        self.assertEqual(issue_call.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
+        self.assertEqual(issue_call.kwargs["action"], "POST")
         self.assertEqual(
-            json.loads(first_issue.kwargs["post"]["properties"]),
+            json.loads(issue_call.kwargs["post"]["properties"]),
             {"Power": True, "temp_set": 25, "mode": "cold", "windspeed": "3"},
         )
+        self.assertEqual(mock_cloud.cloudrequest.call_count, 3)
+        joined_logs = "\n".join(logs.output)
+        self.assertIn("Fetched AC status", joined_logs)
+        self.assertIn("Issuing Tuya DP payload", joined_logs)
 
-        second_issue = mock_cloud.cloudrequest.call_args_list[3]
-        self.assertEqual(second_issue.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
-        self.assertEqual(second_issue.kwargs["action"], "POST")
-        self.assertEqual(json.loads(second_issue.kwargs["post"]["properties"]), {"digit_light": False})
-
-    def test_cloud_turn_off_blanks_standby_led(self) -> None:
+    def test_cloud_offline_40000801_raises_device_offline_error(self) -> None:
         mock_cloud = MagicMock()
-        mock_cloud.cloudrequest.return_value = {"success": True, "result": {}}
-
+        mock_cloud.cloudrequest.return_value = {
+            "success": False,
+            "code": 40000801,
+            "msg": "device offline",
+        }
         ac = CarrierAC(
             device_id="dev123",
             access_id="id",
             access_secret="sec",
             cloud_client=mock_cloud,
         )
-        ac.turn_off(keep_leds_off=True, post_off_delay_s=0)
+        with self.assertLogs("ac_controller.client", level="WARNING") as logs:
+            with self.assertRaises(DeviceOfflineError) as ctx:
+                ac.set_properties({"Power": True})
+        self.assertIsInstance(ctx.exception, RetryablePhaseError)
+        self.assertEqual(mock_cloud.cloudrequest.call_count, 1)
+        self.assertIn("device offline", "\n".join(logs.output).lower())
 
-        self.assertEqual(mock_cloud.cloudrequest.call_count, 2)
-        first_issue = mock_cloud.cloudrequest.call_args_list[0]
-        self.assertEqual(first_issue.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
-        self.assertEqual(first_issue.kwargs["action"], "POST")
-        self.assertEqual(json.loads(first_issue.kwargs["post"]["properties"]), {"Power": False})
-
-        second_issue = mock_cloud.cloudrequest.call_args_list[1]
-        self.assertEqual(second_issue.args[0], "/v2.0/cloud/thing/dev123/shadow/properties/issue")
-        self.assertEqual(second_issue.kwargs["action"], "POST")
-        self.assertEqual(json.loads(second_issue.kwargs["post"]["properties"]), {"digit_light": False})
-
-    def test_cloud_error_retries_and_raises(self) -> None:
+    def test_cloud_error_single_shot_logs_error_and_raises(self) -> None:
         mock_cloud = MagicMock()
-        mock_cloud.cloudrequest.return_value = {"success": False, "msg": "error"}
+        mock_cloud.cloudrequest.return_value = {"success": False, "code": 50000, "msg": "error"}
         ac = CarrierAC(
             device_id="dev123",
             access_id="id",
             access_secret="sec",
             cloud_client=mock_cloud,
         )
-        with self.assertRaises(CarrierACError):
-            ac.set_properties({"Power": True}, retries=2, backoff_s=0)
-        self.assertEqual(mock_cloud.cloudrequest.call_count, 2)
+        with self.assertLogs("ac_controller.client", level="ERROR") as logs:
+            with self.assertRaises(CarrierACError):
+                ac.set_properties({"Power": True})
+        self.assertEqual(mock_cloud.cloudrequest.call_count, 1)
+        self.assertIn("Tuya Cloud v2.0 command failed", "\n".join(logs.output))
+
+    def test_get_status_logs_warning_when_offline(self) -> None:
+        mock_cloud = MagicMock()
+        mock_cloud.cloudrequest.side_effect = [
+            {"success": True, "result": {"is_online": False}},
+            {"success": True, "result": {"properties": [{"code": "Power", "value": False}]}},
+        ]
+        ac = CarrierAC(
+            device_id="dev123",
+            access_id="id",
+            access_secret="sec",
+            cloud_client=mock_cloud,
+        )
+        with self.assertLogs("ac_controller.client", level="WARNING") as logs:
+            state = ac.get_status()
+        self.assertFalse(state.online)
+        self.assertIn("is_online=False", "\n".join(logs.output))
 
     def test_cli_parser_defaults(self) -> None:
         parser = build_parser()
-        args = parser.parse_args(["on", "--temp", "24", "--louver-steps", "2"])
+        args = parser.parse_args(["on", "--temp", "24", "--mode", "cold"])
         self.assertEqual(args.command, "on")
         self.assertEqual(args.temp, 24)
-        self.assertEqual(args.louver_steps, 2)
-        self.assertFalse(args.digit_light)
+        self.assertEqual(args.mode, "cold")
         self.assertIsNone(args.xled)
-        self.assertEqual(args.delay, 16.0)
+        self.assertIsNone(args.mute)
         self.assertFalse(args.json)
-
-        args_delay = parser.parse_args(["on", "--delay", "7.5", "--no-led"])
-        self.assertEqual(args_delay.delay, 7.5)
-        self.assertFalse(args_delay.digit_light)
 
         args2 = parser.parse_args(["status", "--json"])
         self.assertTrue(args2.json)
+
+        args3 = parser.parse_args(["plan", "turn on at 25", "--execute"])
+        self.assertTrue(args3.execute)
+        self.assertFalse(hasattr(args3, "wait"))
 
 
 if __name__ == "__main__":
