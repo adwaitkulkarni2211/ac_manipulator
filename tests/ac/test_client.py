@@ -1,4 +1,4 @@
-"""Unit tests for CarrierAC DP schema, Cloud client, and CLI."""
+"""Unit tests for CarrierAC DP schema, ACState model, and Tuya Cloud client."""
 
 from __future__ import annotations
 
@@ -6,9 +6,14 @@ import json
 import unittest
 from unittest.mock import MagicMock
 
-from ac_controller import ACState, CarrierAC, CarrierACError, DeviceOfflineError, RetryablePhaseError
-from ac_controller.cli import build_parser
-from ac_controller.dps import DP_BY_CODE
+from ac_controller.ac import (
+    ACState,
+    CarrierAC,
+    CarrierACError,
+    DP_BY_CODE,
+    DeviceOfflineError,
+    RetryablePhaseError,
+)
 
 
 class DPSchemaTests(unittest.TestCase):
@@ -65,7 +70,7 @@ class CarrierACClientTests(unittest.TestCase):
             access_secret="sec",
             cloud_client=mock_cloud,
         )
-        with self.assertLogs("ac_controller.client", level="INFO") as logs:
+        with self.assertLogs("ac_controller.ac.client", level="INFO") as logs:
             state = ac.get_status()
             ac.set_state(power=True, temp_c=25, mode="cold", fan_speed=3)
 
@@ -106,7 +111,7 @@ class CarrierACClientTests(unittest.TestCase):
             access_secret="sec",
             cloud_client=mock_cloud,
         )
-        with self.assertLogs("ac_controller.client", level="WARNING") as logs:
+        with self.assertLogs("ac_controller.ac.client", level="WARNING") as logs:
             with self.assertRaises(DeviceOfflineError) as ctx:
                 ac.set_properties({"Power": True})
         self.assertIsInstance(ctx.exception, RetryablePhaseError)
@@ -122,7 +127,7 @@ class CarrierACClientTests(unittest.TestCase):
             access_secret="sec",
             cloud_client=mock_cloud,
         )
-        with self.assertLogs("ac_controller.client", level="ERROR") as logs:
+        with self.assertLogs("ac_controller.ac.client", level="ERROR") as logs:
             with self.assertRaises(CarrierACError):
                 ac.set_properties({"Power": True})
         self.assertEqual(mock_cloud.cloudrequest.call_count, 1)
@@ -140,27 +145,10 @@ class CarrierACClientTests(unittest.TestCase):
             access_secret="sec",
             cloud_client=mock_cloud,
         )
-        with self.assertLogs("ac_controller.client", level="WARNING") as logs:
+        with self.assertLogs("ac_controller.ac.client", level="WARNING") as logs:
             state = ac.get_status()
         self.assertFalse(state.online)
         self.assertIn("is_online=False", "\n".join(logs.output))
-
-    def test_cli_parser_defaults(self) -> None:
-        parser = build_parser()
-        args = parser.parse_args(["on", "--temp", "24", "--mode", "cold"])
-        self.assertEqual(args.command, "on")
-        self.assertEqual(args.temp, 24)
-        self.assertEqual(args.mode, "cold")
-        self.assertIsNone(args.xled)
-        self.assertIsNone(args.mute)
-        self.assertFalse(args.json)
-
-        args2 = parser.parse_args(["status", "--json"])
-        self.assertTrue(args2.json)
-
-        args3 = parser.parse_args(["plan", "turn on at 25", "--execute"])
-        self.assertTrue(args3.execute)
-        self.assertFalse(hasattr(args3, "wait"))
 
 
 if __name__ == "__main__":

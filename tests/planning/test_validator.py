@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import unittest
 
-from ac_controller import ACCommandPlan, ACState, PlanValidationError, validate_plan
-from ac_controller.cli import build_parser
+from ac_controller.ac.models import ACState
+from ac_controller.planning import ACCommandPlan, PlanValidationError, validate_plan
 
 
 class PlanValidatorTests(unittest.TestCase):
@@ -23,7 +23,7 @@ class PlanValidatorTests(unittest.TestCase):
             ],
         }
         plan = ACCommandPlan.from_dict(raw)
-        with self.assertLogs("ac_controller.validator", level="INFO") as logs:
+        with self.assertLogs("ac_controller.planning.validator", level="INFO") as logs:
             res = validate_plan(plan, initial_state=ACState(power=True, digit_light=False))
         self.assertEqual(res.plan, plan)
         self.assertEqual(res.warnings, ())
@@ -68,7 +68,6 @@ class PlanValidatorTests(unittest.TestCase):
             validate_plan(empty_params)
 
     def test_rejects_standby_operating_dps_when_power_is_false(self) -> None:
-        # Power=False in initial state + temp_set without Power=True
         standby_temp = ACCommandPlan.from_dict(
             {
                 "status": "ok",
@@ -80,7 +79,6 @@ class PlanValidatorTests(unittest.TestCase):
             validate_plan(standby_temp, initial_state=ACState(power=False))
         self.assertIn("ignored in standby", str(ctx.exception))
 
-        # temp_set paired with count_on (even without initial_state)
         count_on_with_temp = ACCommandPlan.from_dict(
             {
                 "status": "ok",
@@ -92,7 +90,6 @@ class PlanValidatorTests(unittest.TestCase):
             validate_plan(count_on_with_temp, initial_state=ACState(power=False, digit_light=False))
         self.assertIn("ignored in standby", str(ctx2.exception))
 
-        # Allowed when paired with Power=True in the same phase
         power_on_with_temp = ACCommandPlan.from_dict(
             {
                 "status": "ok",
@@ -144,7 +141,6 @@ class PlanValidatorTests(unittest.TestCase):
         self.assertIn("while count_off is still active", str(ctx.exception))
 
     def test_rejects_digit_light_off_inside_post_wake_and_power_on_windows(self) -> None:
-        # After count_on: must be >= count_on * 60 + 80
         too_soon_after_wake = ACCommandPlan.from_dict(
             {
                 "status": "ok",
@@ -159,7 +155,6 @@ class PlanValidatorTests(unittest.TestCase):
             validate_plan(too_soon_after_wake, initial_state=ACState(power=False, digit_light=False))
         self.assertIn("80s post-wake", str(ctx.exception))
 
-        # After Power=True: must be >= 16s
         too_soon_after_on = ACCommandPlan.from_dict(
             {
                 "status": "ok",
@@ -200,7 +195,7 @@ class PlanValidatorTests(unittest.TestCase):
                 ],
             }
         )
-        with self.assertLogs("ac_controller.validator", level="ERROR"):
+        with self.assertLogs("ac_controller.planning.validator", level="ERROR"):
             with self.assertRaises(PlanValidationError) as ctx:
                 validate_plan(plan)
         msg = str(ctx.exception)
@@ -215,15 +210,10 @@ class PlanValidatorTests(unittest.TestCase):
                 "commands": [{"phase": 1, "delay_s": 0, "params": {"digit_light": False}}],
             }
         )
-        with self.assertLogs("ac_controller.validator", level="WARNING") as logs:
+        with self.assertLogs("ac_controller.planning.validator", level="WARNING") as logs:
             res = validate_plan(plan, initial_state=ACState(power=True, digit_light=False))
         self.assertTrue(any("already False" in w for w in res.warnings))
         self.assertIn("already False", "\n".join(logs.output))
-
-    def test_cli_plan_no_validate_flag(self) -> None:
-        parser = build_parser()
-        args = parser.parse_args(["plan", "turn off", "--no-validate"])
-        self.assertFalse(args.validate)
 
 
 if __name__ == "__main__":

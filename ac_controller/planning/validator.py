@@ -6,11 +6,12 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from .client import ACState
-from .dps import DP_BY_CODE
+from ac_controller.ac.dps import DP_BY_CODE
+from ac_controller.ac.models import ACState
+
 from .planner import ACCommandPlan, VALID_PLAN_STATUSES
 
-logger = logging.getLogger("ac_controller.validator")
+logger = logging.getLogger(__name__)
 
 MIN_COUNT_OFF_MINUTES = 30
 POST_ON_CL_WINDOW_SECONDS = 16
@@ -74,7 +75,6 @@ def validate_plan(
         logger.error("Plan validation failed: %s", "; ".join(errors))
         raise PlanValidationError(errors)
 
-    # Simulated hardware state across cumulative relative delay_s timeline.
     sim_power: bool | None = initial_state.power if initial_state is not None else None
     sim_digit_light: bool | None = initial_state.digit_light if initial_state is not None else None
     active_count_off_s: int | None = (
@@ -106,16 +106,15 @@ def validate_plan(
 
         elapsed_s += cmd.delay_s
 
-        # Advance simulated timer completions that occurred before or at `elapsed_s`.
         if active_count_off_s is not None and elapsed_s >= active_count_off_s:
             sim_power = False
-            sim_digit_light = True  # count_off expiry resets digit_light=True in firmware
+            sim_digit_light = True
             active_count_off_s = None
             last_wake_s = None
             last_wake_source = None
         if active_count_on_s is not None and elapsed_s >= active_count_on_s:
             sim_power = True
-            sim_digit_light = True  # count_on wake resets digit_light=True in firmware
+            sim_digit_light = True
             last_wake_s = active_count_on_s
             last_wake_source = "count_on"
             active_count_on_s = None
@@ -134,7 +133,6 @@ def validate_plan(
         count_off_val = coerced.get("count_off")
         power_val = coerced.get("Power")
 
-        # Determine effective power state for standby DP restriction check.
         if power_val is True:
             effective_power: bool | None = True
         elif power_val is False:
@@ -142,7 +140,6 @@ def validate_plan(
         else:
             effective_power = sim_power
 
-        # Reject operating DPs when AC is in standby (Power=False) or arming count_on without Power=True.
         in_standby = effective_power is False or (count_on_val is not None and count_on_val > 0)
         if in_standby and power_val is not True:
             disallowed = [k for k in coerced if k not in _STANDBY_ALLOWED_DPS]
@@ -152,7 +149,6 @@ def validate_plan(
                     "send them with Power=True or in a phase after wake completes (count_on * 60 + 80s)."
                 )
 
-        # Enforce count_off >= 30 (unless clearing with 0) and timer exclusivity.
         if count_off_val is not None and 0 < count_off_val < MIN_COUNT_OFF_MINUTES:
             errors.append(
                 f"Phase {cmd.phase}: count_off={count_off_val} is rejected by AC firmware "
@@ -184,10 +180,9 @@ def validate_plan(
                     f"Phase {cmd.phase}: cannot arm count_off={count_off_val} while AC power is OFF."
                 )
 
-        # Enforce post-wake startup window before blanking digit_light.
         if power_val is True:
             sim_power = True
-            sim_digit_light = True  # Firmware resets digit_light=True and shows "CL" for 16s
+            sim_digit_light = True
             last_wake_s = elapsed_s
             last_wake_source = "power_on"
             active_count_off_s = None
@@ -203,7 +198,6 @@ def validate_plan(
                     f"{required_buffer}s post-wake 'CL' startup window after wake at t={last_wake_s}s."
                 )
 
-        # Enforce beep-minimizing digit_light=False ordering before arming timers.
         arming_timer = (count_on_val is not None and count_on_val > 0) or (
             count_off_val is not None and count_off_val > 0
         )
@@ -214,10 +208,9 @@ def validate_plan(
                     f"Phase {cmd.phase}: digit_light is ON (or reset by power transition); send digit_light=False before arming a timer to keep it silent."
                 )
 
-        # Update simulated state after this phase executes.
         if power_val is False:
             sim_power = False
-            sim_digit_light = True  # Power-off transition resets digit_light=True in firmware
+            sim_digit_light = True
             active_count_off_s = None
             active_count_on_s = None
             last_wake_s = None
@@ -249,3 +242,13 @@ def validate_plan(
         len(warnings),
     )
     return ValidatedPlan(plan=plan, warnings=tuple(warnings))
+
+
+__all__ = [
+    "MIN_COUNT_OFF_MINUTES",
+    "POST_ON_CL_WINDOW_SECONDS",
+    "POST_WAKE_BUFFER_SECONDS",
+    "PlanValidationError",
+    "ValidatedPlan",
+    "validate_plan",
+]

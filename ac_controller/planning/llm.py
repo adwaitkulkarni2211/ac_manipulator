@@ -8,9 +8,9 @@ from typing import Any, Protocol
 
 import httpx
 
-from .config import get_config, get_secret
+from ac_controller.config import get_config, get_secret
 
-logger = logging.getLogger("ac_controller.llm")
+logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.6-flash", "gemini-3.5-flash-lite")
@@ -219,3 +219,13 @@ class GeminiProvider:
             )
         with httpx.Client(timeout=self.timeout_s) as client:
             return client.post(self._endpoint(model), headers=headers, json=body)
+
+
+__all__ = [
+    "DEFAULT_FALLBACK_MODELS",
+    "DEFAULT_GEMINI_MODEL",
+    "GEMINI_API_BASE",
+    "GeminiProvider",
+    "LLMError",
+    "LLMProvider",
+]

@@ -30,7 +30,7 @@ Convert a plain-English message (e.g., *"turn off in 30 mins and turn on at 3 am
 - Include a short human-readable summary string so the bot can confirm what it understood.
 
 ### 4. Hardware-Aware Rules & Validation
-- Validate all parsed outputs in Python against `ac_controller.dps` limits before accepting them:
+- Validate all parsed outputs in Python against `ac_controller.ac.dps` limits before accepting them:
   - Respect `count_off` minimum limit (`>= 30` min; values `<= 25` are rejected by AC firmware). If the user asks for `< 30` min off-delay, either fall back to a scheduled direct `turn_off` task or warn clearly.
   - Respect `count_on` bounds (`1..1440` min, 1-minute resolution).
   - Never arm `count_on` and `count_off` simultaneously (they share one firmware timer slot; `count_on` wipes `count_off`).

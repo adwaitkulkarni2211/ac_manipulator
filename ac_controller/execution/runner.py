@@ -1,17 +1,19 @@
-"""Stateless chained phase execution and retryable deferral for CarrierAC."""
+"""Stateless chained phase execution engine and live hardware guards."""
 
 from __future__ import annotations
 
 import logging
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Any, Protocol
+from typing import Any
 
-from .client import CarrierAC, CarrierACError, DeviceOfflineError, RetryablePhaseError
-from .planner import ACCommandPlan, PlannedCommand
-from .validator import ValidatedPlan, validate_plan
+from ac_controller.ac.client import CarrierAC, CarrierACError, DeviceOfflineError, RetryablePhaseError
+from ac_controller.planning.planner import ACCommandPlan, PlannedCommand
+from ac_controller.planning.validator import ValidatedPlan, validate_plan
 
-logger = logging.getLogger("ac_controller.executor")
+from .schedulers.base import PhaseScheduler
+
+logger = logging.getLogger(__name__)
 
 MAX_PHASE_RETRIES = 3
 DEFAULT_RETRY_DELAY_S = 15
@@ -23,62 +25,6 @@ class PendingPowerOffError(RetryablePhaseError):
 
 class PendingTimerError(RetryablePhaseError):
     """Raised when a post-wake command runs while count_on is still counting down on the MCU."""
-
-
-class PhaseScheduler(Protocol):
-    """Scheduler interface for enqueuing a future phase (local queue or Cloud Tasks)."""
-
-    def schedule(
-        self,
-        plan_id: str,
-        phase: PlannedCommand,
-        delay_s: int,
-        attempt: int = 1,
-    ) -> None:
-        """Enqueue `phase` for `plan_id` to run after `delay_s` seconds."""
-        ...
-
-
-@dataclass(frozen=True)
-class ScheduledPhase:
-    """In-memory representation of a scheduled phase task."""
-
-    plan_id: str
-    phase: PlannedCommand
-    delay_s: int
-    attempt: int = 1
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "plan_id": self.plan_id,
-            "phase": asdict(self.phase),
-            "delay_s": self.delay_s,
-            "attempt": self.attempt,
-        }
-
-
-class RecordingScheduler:
-    """In-memory PhaseScheduler that records scheduled phases for CLI dry/step output and tests."""
-
-    def __init__(self) -> None:
-        self.scheduled: list[ScheduledPhase] = []
-
-    def schedule(
-        self,
-        plan_id: str,
-        phase: PlannedCommand,
-        delay_s: int,
-        attempt: int = 1,
-    ) -> None:
-        entry = ScheduledPhase(plan_id=plan_id, phase=phase, delay_s=delay_s, attempt=attempt)
-        self.scheduled.append(entry)
-        logger.info(
-            "Recorded scheduled task: plan_id=%s phase=%d delay_s=%d attempt=%d",
-            plan_id,
-            phase.phase,
-            delay_s,
-            attempt,
-        )
 
 
 @dataclass(frozen=True)
@@ -170,12 +116,21 @@ class PhaseRunner:
 
         first = plan.commands[0]
         if first.delay_s > 0:
-            self.scheduler.schedule(active_plan_id, first, first.delay_s, attempt=1)
+            task_name = f"{active_plan_id}-p{first.phase}"
+            self.scheduler.schedule(
+                active_plan_id,
+                first,
+                first.delay_s,
+                attempt=1,
+                plan=plan,
+                task_name=task_name,
+            )
             logger.info(
-                "Plan %s deferred Phase %d to scheduler with delay_s=%d.",
+                "Plan %s deferred Phase %d to scheduler with delay_s=%d (task_name=%s).",
                 active_plan_id,
                 first.phase,
                 first.delay_s,
+                task_name,
             )
             return PlanStartResult(
                 plan_id=active_plan_id,
@@ -253,7 +208,15 @@ class PhaseRunner:
                 )
                 if self.raise_on_retryable:
                     raise
-                self.scheduler.schedule(plan_id, target_cmd, retry_delay, attempt=attempt + 1)
+                retry_task_name = f"{plan_id}-p{target_cmd.phase}-a{attempt + 1}"
+                self.scheduler.schedule(
+                    plan_id,
+                    target_cmd,
+                    retry_delay,
+                    attempt=attempt + 1,
+                    plan=plan,
+                    task_name=retry_task_name,
+                )
                 return PhaseExecutionResult(
                     plan_id=plan_id,
                     phase=target_cmd.phase,
@@ -284,7 +247,15 @@ class PhaseRunner:
         next_delay_s: int | None = None
         if target_idx + 1 < len(plan.commands):
             next_cmd = plan.commands[target_idx + 1]
-            self.scheduler.schedule(plan_id, next_cmd, next_cmd.delay_s, attempt=1)
+            next_task_name = f"{plan_id}-p{next_cmd.phase}"
+            self.scheduler.schedule(
+                plan_id,
+                next_cmd,
+                next_cmd.delay_s,
+                attempt=1,
+                plan=plan,
+                task_name=next_task_name,
+            )
             next_phase_num = next_cmd.phase
             next_delay_s = next_cmd.delay_s
             logger.info(
@@ -347,9 +318,6 @@ __all__ = [
     "PendingTimerError",
     "PhaseExecutionResult",
     "PhaseRunner",
-    "PhaseScheduler",
     "PlanStartResult",
-    "RecordingScheduler",
     "RetryablePhaseError",
-    "ScheduledPhase",
 ]
