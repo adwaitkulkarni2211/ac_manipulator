@@ -6,6 +6,8 @@ from .dps import DP_BY_CODE, DPSpec
 from .executor import (
     DEFAULT_RETRY_DELAY_S,
     MAX_PHASE_RETRIES,
+    DuplicateTaskError,
+    InMemoryPhaseScheduler,
     PendingPowerOffError,
     PendingTimerError,
     PhaseExecutionResult,
@@ -30,7 +32,9 @@ __all__ = [
     "DP_BY_CODE",
     "DPSpec",
     "DeviceOfflineError",
+    "DuplicateTaskError",
     "GeminiProvider",
+    "InMemoryPhaseScheduler",
     "LLMError",
     "LLMProvider",
     "MAX_PHASE_RETRIES",

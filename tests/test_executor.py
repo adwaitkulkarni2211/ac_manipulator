@@ -15,9 +15,12 @@ from ac_controller import (
     CarrierAC,
     CarrierACError,
     DeviceOfflineError,
+    DuplicateTaskError,
+    InMemoryPhaseScheduler,
     PendingPowerOffError,
     PendingTimerError,
     PhaseRunner,
+    PlannedCommand,
     RecordingScheduler,
     RetryablePhaseError,
 )
@@ -370,6 +373,105 @@ class ExecutorTests(unittest.TestCase):
         self.assertTrue(issubclass(PendingPowerOffError, RetryablePhaseError))
         self.assertTrue(issubclass(PendingTimerError, RetryablePhaseError))
         self.assertTrue(issubclass(RetryablePhaseError, CarrierACError))
+
+    def test_in_memory_scheduler_ordering_tombstones_and_pop_due(self) -> None:
+        now = [1000.0]
+        scheduler = InMemoryPhaseScheduler(clock=lambda: now[0], max_tombstones=3)
+        cmd1 = PlannedCommand(phase=1, delay_s=60, params={"Power": False})
+        cmd2 = PlannedCommand(phase=2, delay_s=10, params={"digit_light": False})
+        cmd3 = PlannedCommand(phase=1, delay_s=10, params={"Power": True})
+        plan_a = ACCommandPlan(status="ok", summary="A", commands=(cmd1,))
+        plan_b = ACCommandPlan(status="ok", summary="B", commands=(cmd2,))
+        plan_c = ACCommandPlan(status="ok", summary="C", commands=(cmd3,))
+
+        scheduler.schedule("plan-a", cmd1, 60, plan=plan_a, task_name="u1-p1")
+        scheduler.schedule("plan-b", cmd2, 10, plan=plan_b, task_name="u2-p2")
+        scheduler.schedule("plan-c", cmd3, 10, plan=plan_c, task_name="u3-p1")
+
+        ordered = scheduler.list_tasks()
+        self.assertEqual([t.task_name for t in ordered], ["u2-p2", "u3-p1", "u1-p1"])
+        self.assertEqual(ordered[0].run_at_epoch_s, 1010.0)
+        self.assertEqual(ordered[0].plan, plan_b)
+
+        # Duplicate while pending is rejected.
+        with self.assertLogs("ac_controller.executor", level="WARNING") as dup_logs:
+            with self.assertRaises(DuplicateTaskError):
+                scheduler.schedule("plan-b", cmd2, 10, plan=plan_b, task_name="u2-p2")
+        self.assertIn("Duplicate task rejected", "\n".join(dup_logs.output))
+
+        # Pop due tasks at t=1010 returns only u2-p2 and u3-p1 in order.
+        now[0] = 1010.0
+        due = scheduler.pop_due_tasks()
+        self.assertEqual([t.task_name for t in due], ["u2-p2", "u3-p1"])
+
+        # Replay of popped task is still rejected via tombstone.
+        with self.assertRaises(DuplicateTaskError):
+            scheduler.schedule("plan-b", cmd2, 5, plan=plan_b, task_name="u2-p2")
+
+        # Selective clear keeps excluded plan, removes others.
+        self.assertTrue(scheduler.delete_task("nonexistent") is False)
+        scheduler.schedule("plan-d", cmd1, 5, plan=plan_a, task_name="u4-p1")
+        removed = scheduler.clear_tasks(exclude_plan_id="plan-d")
+        self.assertEqual(removed, 1)
+        self.assertEqual([t.task_name for t in scheduler.list_tasks()], ["u4-p1"])
+
+        # Tombstone eviction: u4-p1 pushed out u1-p1 (max_tombstones=3 -> u2-p2, u3-p1, u4-p1).
+        scheduler.schedule("plan-a", cmd1, 5, plan=plan_a, task_name="u1-p1")
+        self.assertTrue(scheduler.delete_task("u1-p1"))
+        # Deleted task still tombstoned.
+        with self.assertRaises(DuplicateTaskError):
+            scheduler.schedule("plan-a", cmd1, 5, plan=plan_a, task_name="u1-p1")
+
+    def test_phase_runner_forwards_self_contained_plan_and_task_names(self) -> None:
+        ac, _ = self._make_ac()
+        scheduler = InMemoryPhaseScheduler(clock=lambda: 500.0)
+        runner = PhaseRunner(ac, scheduler)
+        plan = ACCommandPlan.from_dict(
+            {
+                "status": "ok",
+                "summary": "Turn on and blank LED",
+                "commands": [
+                    {"phase": 1, "delay_s": 0, "params": {"Power": True}},
+                    {"phase": 2, "delay_s": 16, "params": {"digit_light": False}},
+                ],
+            }
+        )
+        res = runner.start_plan(plan, plan_id="u42")
+        self.assertEqual(res.status, "completed")
+        tasks = scheduler.list_tasks()
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0].task_name, "u42-p2")
+        self.assertEqual(tasks[0].plan, plan)
+        self.assertEqual(tasks[0].to_dict()["plan"], plan.to_dict())
+
+        # Delayed Phase 1 also carries full plan and deterministic task name.
+        delayed_plan = ACCommandPlan.from_dict(
+            {
+                "status": "ok",
+                "summary": "Off in 5m",
+                "commands": [
+                    {"phase": 1, "delay_s": 300, "params": {"Power": False}},
+                    {"phase": 2, "delay_s": 2, "params": {"digit_light": False}},
+                ],
+            }
+        )
+        res2 = runner.start_plan(delayed_plan, plan_id="u99")
+        self.assertEqual(res2.status, "scheduled")
+        task_names = [t.task_name for t in scheduler.list_tasks()]
+        self.assertIn("u99-p1", task_names)
+        u99 = next(t for t in scheduler.list_tasks() if t.task_name == "u99-p1")
+        self.assertEqual(u99.plan, delayed_plan)
+
+    def test_recording_scheduler_manage_methods(self) -> None:
+        scheduler = RecordingScheduler()
+        cmd = PlannedCommand(phase=1, delay_s=0, params={"Power": False})
+        scheduler.schedule("p1", cmd, 0, task_name="p1-p1")
+        scheduler.schedule("p2", cmd, 5, task_name="p2-p1")
+        self.assertEqual(len(scheduler.list_tasks()), 2)
+        self.assertEqual(scheduler.clear_tasks(exclude_plan_id="p2"), 1)
+        self.assertTrue(scheduler.delete_task("p2-p1"))
+        self.assertFalse(scheduler.delete_task("p2-p1"))
+        self.assertEqual(scheduler.list_tasks(), [])
 
 
 if __name__ == "__main__":

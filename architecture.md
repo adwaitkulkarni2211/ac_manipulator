@@ -13,17 +13,21 @@ Under the hood, the Carrier Wi-Fi-CMI AC runs on **Tuya** hardware. Instead of t
 `ac_controller` is **100% stateless and `time.sleep()`-free** so every command or scheduled phase executes in a single fast request:
 
 ```text
-  You (Terminal / Webhook)
+  You (Terminal / Telegram Phone / Webhook)
            │
-           ▼
-   ac_controller/cli.py        ◄── Parses CLI commands (`status`, `on`, `off`, `step`, `set`, `plan`, `run-phase`)
+           ├──► ac_controller/server.py    ◄── FastAPI (`GET /healthz`, `POST /webhook/telegram`, `POST /tasks/run-phase`)
+           ├──► ac_controller/cli.py       ◄── CLI (`status`, `on`, `off`, `step`, `set`, `plan`, `run-phase`, `local-bot`)
+           │         │
+           │         ▼
+           │    ac_controller/bot.py       ◄── Shared `TelegramBotService` & `PhaseTaskWorker` (allowlist, dedup, alerts)
+           │         └──► ac_controller/telegram.py  ◄── Direct `httpx` Bot API client & `sanitize_outbound_text()`
            │
            ├──► ac_controller/planner.py    ◄── Builds privacy-safe prompt & parses Gemini JSON (`delay_s`, `params`)
            │         └──► ac_controller/llm.py       ◄── Single-shot Gemini REST client with instant model failover
            │
            ├──► ac_controller/validator.py  ◄── Simulates `delay_s` timeline, standby DP rules, timers, & wake buffers
            │
-           ├──► ac_controller/executor.py   ◄── `PhaseRunner` executes 1 phase & chains Phase N+1 via `PhaseScheduler`
+           ├──► ac_controller/executor.py   ◄── `PhaseRunner`, `PhaseScheduler`, `InMemoryPhaseScheduler` (tombstones)
            │
            ▼
    ac_controller/client.py     ◄── Single-shot Tuya Cloud v2.0 client + `DeviceOfflineError` (`40000801`) detection
@@ -46,10 +50,30 @@ Timed sequences (like turning the AC on and blanking the front LED 16 seconds la
 - **`note`** (`str`): Optional diagnostic explanation.
 
 ### Chained Scheduling & Retries (`executor.py`)
-`PhaseRunner` executes **one phase at a time** and delegates future waits to a `PhaseScheduler` protocol (`schedule(plan_id, phase, delay_s, attempt=1)`):
-1. **`start_plan()`**: Validates the plan. If `Phase 1.delay_s == 0`, executes Phase 1 immediately; if `Phase 1.delay_s > 0`, enqueues Phase 1 on `PhaseScheduler` without touching the AC.
-2. **`run_phase()`**: Enforces live hardware guards (`PendingPowerOffError` before `count_on > 0`; `PendingTimerError` while `count_on > 0` before a delayed `digit_light=False`), issues `ac.set_properties(cmd.params)`, and enqueues `Phase N+1` (with `delay_s = Phase[N+1].delay_s`) **only after Phase `N` succeeds**.
+`PhaseRunner` executes **one phase at a time** and delegates future waits to a `PhaseScheduler` protocol (`schedule(plan_id, phase, delay_s, attempt=1, *, plan=None, task_name=None)`, `list_tasks()`, `delete_task(task_name)`, `clear_tasks(exclude_plan_id=...)`):
+1. **`start_plan()`**: Validates the plan. If `Phase 1.delay_s == 0`, executes Phase 1 immediately; if `Phase 1.delay_s > 0`, enqueues Phase 1 on `PhaseScheduler` with the full `ACCommandPlan` payload and deterministic `task_name` (`{plan_id}-p{phase}`) without touching the AC.
+2. **`run_phase()`**: Enforces live hardware guards (`PendingPowerOffError` before `count_on > 0`; `PendingTimerError` while `count_on > 0` before a delayed `digit_light=False`), issues `ac.set_properties(cmd.params)`, and enqueues `Phase N+1` (with `delay_s = Phase[N+1].delay_s`, full `plan`, and `task_name="{plan_id}-p{next_phase}"`) **only after Phase `N` succeeds**.
 3. **3-Retry Wake/Offline Handling**: If Tuya reports `is_online=False` (stale cache), `PhaseRunner` still attempts the issue; if Tuya returns `40000801` (`DeviceOfflineError`) or a live guard triggers (`RetryablePhaseError`), `PhaseRunner` defers and re-schedules the **same** phase up to 3 retries (`attempt=1..4`) before logging an `ERROR` and aborting remaining phases.
+4. **Deduplication & Tombstones**: `InMemoryPhaseScheduler` (used by `local-bot` and default local FastAPI state) is thread-safe, orders pending tasks by `run_at_epoch_s`, supports `pop_due_tasks()`, and retains a bounded tombstone set (`max_tombstones=2048`) so duplicate deterministic task names raise `DuplicateTaskError` even after a task completes or is deleted.
+
+---
+
+## 2.5. Telegram Bot & HTTP Interface
+
+The Telegram integration shares one transport-agnostic domain layer (`ac_controller/bot.py`) across both FastAPI (`ac_controller/server.py`) and local polling (`ac_controller/cli.py local-bot`), using a direct `httpx` client and centralized secret/traceback sanitizer (`ac_controller/telegram.py`).
+
+### HTTP Endpoints (`ac_controller/server.py`)
+- **`GET /healthz`**: Liveness check returning `{"status": "ok"}`.
+- **`POST /webhook/telegram`**: Validates `X-Telegram-Bot-Api-Secret-Token` in constant time (`hmac.compare_digest`; returns HTTP `403` on mismatch), silently ignores non-allowlisted `chat.id` senders (HTTP `200`, `WARNING` log, zero reply), deduplicates incoming updates via deterministic task IDs (`u{update_id}-p1` / `u{update_id}-off-led`) **before** cancelling older pending plans, and replies `< 5s`.
+- **`POST /tasks/run-phase`**: Executes one scheduled phase payload (`{plan_id, phase_number, plan, attempt?}`, falling back to `X-CloudTasks-TaskRetryCount + 1` when `attempt` is omitted). Returns HTTP `503` on retryable deferrals while retries remain, HTTP `200` quietly on success, and HTTP `200` (`"status": "failed_permanently"`) after sending one sanitized Telegram alert on non-retryable or retry-exhausted failure.
+
+### Telegram Slash Commands
+- **`/status`**: Live AC state, `online` flag, hardware timers (`count_on`/`count_off`), and next pending scheduled task.
+- **`/cancel`**: Deletes all queued tasks and clears `count_on=0` or `count_off=0` **only** when currently `> 0`.
+- **`/off`**: Deduplicates `u{update_id}-off-led`, clears older plans, sends immediate `Power=False`, and queues `delay_s=2` `digit_light=False` (zero `time.sleep()`).
+- **`/led_off`**: Sends `digit_light=False`.
+- **`/help` / `/start`**: Shows supported commands and plain-English examples.
+- **Plain-English text**: Reads live status (proceeding with a `WARNING` if `online=False`), runs `ACPlanner.plan()` + `validate_plan()`, replies with clarifying question/reason if `status != "ok"`, or enqueues Phase 1 (`u{update_id}-p1`), clears older plans, and replies with phase delays and beep/LED notes.
 
 ---
 
@@ -86,7 +110,7 @@ python -m venv .venv
 Copy-Item .env.example .env
 ```
 
-Fill in `.env` (`TUYA_REGION`, `TUYA_ACCESS_ID`, `TUYA_ACCESS_SECRET`, `TUYA_DEVICE_ID`, `GEMINI_API_KEY`). Runtime settings (`[gemini]` models/timeout, `[planner]` timezone and `system_prompt`) live in [config.toml](config.toml) and can also be loaded from `AC_CONFIG_URI` (local path or `gs://` GCS URI).
+Fill in `.env` (`TUYA_REGION`, `TUYA_ACCESS_ID`, `TUYA_ACCESS_SECRET`, `TUYA_DEVICE_ID`, `GEMINI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`). Runtime settings (`[gemini]` models/timeout, `[planner]` timezone and `system_prompt`) live in [config.toml](config.toml) and can also be loaded from `AC_CONFIG_URI` (local path or `gs://` GCS URI).
 
 ### Run the Offline Tests
 ```powershell
@@ -117,6 +141,13 @@ Common flag accepted after any subcommand: `--json` (prints raw JSON instead of 
 
 # Manually trigger a specific phase from a saved plan JSON file
 .\.venv\Scripts\python.exe -m ac_controller.cli run-phase plan.json --phase 2 --plan-id local-1
+
+# Run the Telegram bot locally without ngrok or Cloud Run (polling + InMemoryPhaseScheduler)
+.\.venv\Scripts\python.exe -m ac_controller.cli local-bot --poll-timeout 2
+# Add --delete-webhook only if you want to detach an active production webhook first
+
+# Run the FastAPI HTTP server locally
+.\.venv\Scripts\python.exe -m uvicorn ac_controller.server:app --host 0.0.0.0 --port 8080
 ```
 
 ### Using `ac_controller` in Python

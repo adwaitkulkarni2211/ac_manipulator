@@ -220,7 +220,11 @@ class ACCommandPlan:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "status": self.status,
+            "summary": self.summary,
+            "commands": [asdict(cmd) for cmd in self.commands],
+        }
 
 
 class ACPlanner:

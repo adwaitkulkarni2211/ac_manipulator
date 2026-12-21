@@ -6,14 +6,18 @@ import argparse
 import json
 import logging
 import sys
+import threading
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from .bot import PhaseTaskWorker, TelegramBotService
 from .client import CarrierAC, CarrierACError
+from .config import get_secret
 from .dps import DP_SPECS
-from .executor import PhaseRunner, RecordingScheduler
+from .executor import InMemoryPhaseScheduler, PhaseRunner, RecordingScheduler
 from .planner import ACCommandPlan, ACPlanner
+from .telegram import TelegramBotClient, TelegramError
 from .validator import PlanValidationError, validate_plan
 
 logger = logging.getLogger("ac_controller.cli")
@@ -116,7 +120,134 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--plan-id", default="local-cli", help="Plan identifier for logs/scheduler.")
     p_run.add_argument("--attempt", type=int, default=1, help="1-based attempt counter (default: 1).")
 
+    p_local_bot = sub.add_parser(
+        "local-bot",
+        help="Run the Telegram bot locally using getUpdates polling and an in-memory phase scheduler.",
+    )
+    p_local_bot.add_argument(
+        "--poll-timeout",
+        type=int,
+        default=2,
+        help="Long-poll timeout in seconds for Telegram getUpdates (default: 2).",
+    )
+    p_local_bot.add_argument(
+        "--delete-webhook",
+        action="store_true",
+        help="Explicitly delete any active Telegram webhook before polling.",
+    )
+
     return parser
+
+
+def poll_and_dispatch_once(
+    client: TelegramBotClient,
+    bot_service: TelegramBotService,
+    phase_worker: PhaseTaskWorker,
+    scheduler: InMemoryPhaseScheduler,
+    *,
+    offset: int | None = None,
+    poll_timeout: int = 2,
+) -> int | None:
+    """Run one Telegram polling cycle and execute any due in-memory scheduled tasks."""
+    next_offset = offset
+    updates = client.get_updates(offset=offset, timeout=poll_timeout)
+    for update in updates:
+        update_id = update.get("update_id")
+        if isinstance(update_id, int) and not isinstance(update_id, bool):
+            candidate = update_id + 1
+            next_offset = candidate if next_offset is None else max(next_offset, candidate)
+        bot_service.handle_update(update)
+
+    for task in scheduler.pop_due_tasks():
+        if task.plan is None:
+            logger.error(
+                "Skipping due task without self-contained plan payload: task_name=%s plan_id=%s",
+                task.task_name,
+                task.plan_id,
+            )
+            continue
+        phase_worker.execute(
+            {
+                "plan_id": task.plan_id,
+                "phase_number": task.phase.phase,
+                "plan": task.plan,
+                "attempt": task.attempt,
+            },
+            external_retries=False,
+        )
+    return next_offset
+
+
+def run_local_bot(*, poll_timeout: int = 2, delete_webhook: bool = False) -> int:
+    """Start the local Telegram polling loop backed by InMemoryPhaseScheduler."""
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    allowed_raw = get_secret("TELEGRAM_ALLOWED_CHAT_ID")
+    if not allowed_raw.strip():
+        logger.error("TELEGRAM_ALLOWED_CHAT_ID is required for local-bot.")
+        return 1
+
+    try:
+        client = TelegramBotClient()
+    except TelegramError as exc:
+        logger.error("Unable to initialize TelegramBotClient: %s", exc)
+        return 1
+
+    if delete_webhook:
+        try:
+            client.delete_webhook(drop_pending_updates=False)
+        except TelegramError as exc:
+            logger.error("Failed to delete Telegram webhook: %s", exc)
+            return 1
+
+    ac = CarrierAC()
+    planner = ACPlanner()
+    scheduler = InMemoryPhaseScheduler()
+    webhook_secret = get_secret("TELEGRAM_WEBHOOK_SECRET")
+    secrets = (client.bot_token, webhook_secret)
+    bot_service = TelegramBotService(
+        ac=ac,
+        planner=planner,
+        scheduler=scheduler,
+        messenger=client,
+        allowed_chat_ids=allowed_raw,
+        secrets=secrets,
+    )
+    phase_worker = PhaseTaskWorker(
+        ac=ac,
+        scheduler=scheduler,
+        messenger=client,
+        alert_chat_id=bot_service.primary_chat_id,
+        secrets=secrets,
+    )
+
+    stop_event = threading.Event()
+    offset: int | None = None
+    logger.info(
+        "Starting local-bot polling loop (poll_timeout=%ds, delete_webhook=%s, allowed_chats=%s).",
+        poll_timeout,
+        delete_webhook,
+        list(bot_service.allowed_chat_ids),
+    )
+    try:
+        while not stop_event.is_set():
+            try:
+                offset = poll_and_dispatch_once(
+                    client,
+                    bot_service,
+                    phase_worker,
+                    scheduler,
+                    offset=offset,
+                    poll_timeout=poll_timeout,
+                )
+            except TelegramError as exc:
+                logger.error("Telegram polling cycle failed: %s", exc)
+                stop_event.wait(2.0)
+            except Exception as exc:
+                logger.error("Unexpected error in local-bot loop: %s", exc, exc_info=True)
+                stop_event.wait(1.0)
+    except KeyboardInterrupt:
+        logger.info("Stopping local-bot polling loop (KeyboardInterrupt).")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -125,8 +256,15 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         stream=sys.stderr,
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "local-bot":
+        return run_local_bot(
+            poll_timeout=args.poll_timeout,
+            delete_webhook=args.delete_webhook,
+        )
 
     if args.command == "list-dps":
         rows = [

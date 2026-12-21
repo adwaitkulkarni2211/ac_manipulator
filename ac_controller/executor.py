@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 import uuid
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol
 
@@ -15,6 +19,11 @@ logger = logging.getLogger("ac_controller.executor")
 
 MAX_PHASE_RETRIES = 3
 DEFAULT_RETRY_DELAY_S = 15
+DEFAULT_MAX_TOMBSTONES = 2048
+
+
+class DuplicateTaskError(RuntimeError):
+    """Raised when enqueueing a task whose deterministic task_name already exists."""
 
 
 class PendingPowerOffError(RetryablePhaseError):
@@ -25,20 +34,6 @@ class PendingTimerError(RetryablePhaseError):
     """Raised when a post-wake command runs while count_on is still counting down on the MCU."""
 
 
-class PhaseScheduler(Protocol):
-    """Scheduler interface for enqueuing a future phase (local queue or Cloud Tasks)."""
-
-    def schedule(
-        self,
-        plan_id: str,
-        phase: PlannedCommand,
-        delay_s: int,
-        attempt: int = 1,
-    ) -> None:
-        """Enqueue `phase` for `plan_id` to run after `delay_s` seconds."""
-        ...
-
-
 @dataclass(frozen=True)
 class ScheduledPhase:
     """In-memory representation of a scheduled phase task."""
@@ -47,6 +42,9 @@ class ScheduledPhase:
     phase: PlannedCommand
     delay_s: int
     attempt: int = 1
+    plan: ACCommandPlan | None = None
+    task_name: str = ""
+    run_at_epoch_s: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -54,7 +52,39 @@ class ScheduledPhase:
             "phase": asdict(self.phase),
             "delay_s": self.delay_s,
             "attempt": self.attempt,
+            "plan": self.plan.to_dict() if self.plan is not None else None,
+            "task_name": self.task_name,
+            "run_at_epoch_s": self.run_at_epoch_s,
         }
+
+
+class PhaseScheduler(Protocol):
+    """Scheduler interface for enqueuing and managing future phases (local queue or Cloud Tasks)."""
+
+    def schedule(
+        self,
+        plan_id: str,
+        phase: PlannedCommand,
+        delay_s: int,
+        attempt: int = 1,
+        *,
+        plan: ACCommandPlan | None = None,
+        task_name: str | None = None,
+    ) -> None:
+        """Enqueue `phase` for `plan_id` to run after `delay_s` seconds."""
+        ...
+
+    def list_tasks(self) -> list[ScheduledPhase]:
+        """Return pending scheduled tasks ordered by scheduled execution time."""
+        ...
+
+    def delete_task(self, task_name: str) -> bool:
+        """Delete a single pending task by `task_name`. Returns True if deleted."""
+        ...
+
+    def clear_tasks(self, *, exclude_plan_id: str | None = None) -> int:
+        """Delete pending tasks (optionally keeping tasks matching `exclude_plan_id`)."""
+        ...
 
 
 class RecordingScheduler:
@@ -69,16 +99,184 @@ class RecordingScheduler:
         phase: PlannedCommand,
         delay_s: int,
         attempt: int = 1,
+        *,
+        plan: ACCommandPlan | None = None,
+        task_name: str | None = None,
     ) -> None:
-        entry = ScheduledPhase(plan_id=plan_id, phase=phase, delay_s=delay_s, attempt=attempt)
+        effective_name = (task_name or "").strip()
+        entry = ScheduledPhase(
+            plan_id=plan_id,
+            phase=phase,
+            delay_s=delay_s,
+            attempt=attempt,
+            plan=plan,
+            task_name=effective_name,
+        )
         self.scheduled.append(entry)
         logger.info(
-            "Recorded scheduled task: plan_id=%s phase=%d delay_s=%d attempt=%d",
+            "Recorded scheduled task: task_name=%s plan_id=%s phase=%d delay_s=%d attempt=%d",
+            effective_name or "-",
             plan_id,
             phase.phase,
             delay_s,
             attempt,
         )
+
+    def list_tasks(self) -> list[ScheduledPhase]:
+        return list(self.scheduled)
+
+    def delete_task(self, task_name: str) -> bool:
+        before = len(self.scheduled)
+        self.scheduled = [item for item in self.scheduled if item.task_name != task_name]
+        removed = before - len(self.scheduled)
+        if removed:
+            logger.info("Deleted %d recorded task(s) matching task_name=%s", removed, task_name)
+        return removed > 0
+
+    def clear_tasks(self, *, exclude_plan_id: str | None = None) -> int:
+        before = len(self.scheduled)
+        if exclude_plan_id is None:
+            self.scheduled = []
+        else:
+            self.scheduled = [item for item in self.scheduled if item.plan_id == exclude_plan_id]
+        removed = before - len(self.scheduled)
+        logger.info(
+            "Cleared %d recorded task(s) (exclude_plan_id=%s)",
+            removed,
+            exclude_plan_id or "-",
+        )
+        return removed
+
+
+class InMemoryPhaseScheduler:
+    """Thread-safe local PhaseScheduler with Cloud Tasks-style tombstone deduplication."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.time,
+        max_tombstones: int = DEFAULT_MAX_TOMBSTONES,
+    ) -> None:
+        self._clock = clock
+        self._max_tombstones = max(0, max_tombstones)
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._pending: dict[str, tuple[int, ScheduledPhase]] = {}
+        self._tombstones: OrderedDict[str, None] = OrderedDict()
+
+    def _record_tombstone_locked(self, task_name: str) -> None:
+        if self._max_tombstones == 0:
+            return
+        self._tombstones[task_name] = None
+        self._tombstones.move_to_end(task_name)
+        while len(self._tombstones) > self._max_tombstones:
+            self._tombstones.popitem(last=False)
+
+    def schedule(
+        self,
+        plan_id: str,
+        phase: PlannedCommand,
+        delay_s: int,
+        attempt: int = 1,
+        *,
+        plan: ACCommandPlan | None = None,
+        task_name: str | None = None,
+    ) -> None:
+        effective_name = (task_name or "").strip() or (
+            f"{plan_id}-p{phase.phase}-a{attempt}-{uuid.uuid4().hex[:8]}"
+        )
+        now = float(self._clock())
+        run_at = now + max(0, delay_s)
+        entry = ScheduledPhase(
+            plan_id=plan_id,
+            phase=phase,
+            delay_s=delay_s,
+            attempt=attempt,
+            plan=plan,
+            task_name=effective_name,
+            run_at_epoch_s=run_at,
+        )
+
+        with self._lock:
+            if effective_name in self._pending or effective_name in self._tombstones:
+                logger.warning(
+                    "Duplicate task rejected: task_name=%s plan_id=%s phase=%d attempt=%d",
+                    effective_name,
+                    plan_id,
+                    phase.phase,
+                    attempt,
+                )
+                raise DuplicateTaskError(
+                    f"Task {effective_name!r} already exists or was recently processed."
+                )
+            self._seq += 1
+            self._pending[effective_name] = (self._seq, entry)
+            self._record_tombstone_locked(effective_name)
+
+        logger.info(
+            "Enqueued task: task_name=%s plan_id=%s phase=%d delay_s=%d attempt=%d run_at=%.2f",
+            effective_name,
+            plan_id,
+            phase.phase,
+            delay_s,
+            attempt,
+            run_at,
+        )
+
+    def _sorted_pending_locked(self) -> list[tuple[int, ScheduledPhase]]:
+        return sorted(
+            self._pending.values(),
+            key=lambda pair: (pair[1].run_at_epoch_s if pair[1].run_at_epoch_s is not None else 0.0, pair[0]),
+        )
+
+    def list_tasks(self) -> list[ScheduledPhase]:
+        with self._lock:
+            return [entry for _, entry in self._sorted_pending_locked()]
+
+    def delete_task(self, task_name: str) -> bool:
+        with self._lock:
+            removed = self._pending.pop(task_name, None)
+        if removed is not None:
+            logger.info(
+                "Deleted pending task: task_name=%s plan_id=%s phase=%d",
+                task_name,
+                removed[1].plan_id,
+                removed[1].phase.phase,
+            )
+            return True
+        return False
+
+    def clear_tasks(self, *, exclude_plan_id: str | None = None) -> int:
+        removed_names: list[str] = []
+        with self._lock:
+            for name, (_, entry) in list(self._pending.items()):
+                if exclude_plan_id is None or entry.plan_id != exclude_plan_id:
+                    del self._pending[name]
+                    removed_names.append(name)
+        logger.info(
+            "Cleared %d pending task(s) (exclude_plan_id=%s): %s",
+            len(removed_names),
+            exclude_plan_id or "-",
+            removed_names,
+        )
+        return len(removed_names)
+
+    def pop_due_tasks(self, *, now_epoch_s: float | None = None) -> list[ScheduledPhase]:
+        cutoff = float(now_epoch_s if now_epoch_s is not None else self._clock())
+        due: list[ScheduledPhase] = []
+        with self._lock:
+            for _, entry in self._sorted_pending_locked():
+                run_at = entry.run_at_epoch_s if entry.run_at_epoch_s is not None else 0.0
+                if run_at <= cutoff:
+                    del self._pending[entry.task_name]
+                    due.append(entry)
+        if due:
+            logger.info(
+                "Popped %d due task(s): %s",
+                len(due),
+                [item.task_name for item in due],
+            )
+        return due
 
 
 @dataclass(frozen=True)
@@ -170,12 +368,21 @@ class PhaseRunner:
 
         first = plan.commands[0]
         if first.delay_s > 0:
-            self.scheduler.schedule(active_plan_id, first, first.delay_s, attempt=1)
+            task_name = f"{active_plan_id}-p{first.phase}"
+            self.scheduler.schedule(
+                active_plan_id,
+                first,
+                first.delay_s,
+                attempt=1,
+                plan=plan,
+                task_name=task_name,
+            )
             logger.info(
-                "Plan %s deferred Phase %d to scheduler with delay_s=%d.",
+                "Plan %s deferred Phase %d to scheduler with delay_s=%d (task_name=%s).",
                 active_plan_id,
                 first.phase,
                 first.delay_s,
+                task_name,
             )
             return PlanStartResult(
                 plan_id=active_plan_id,
@@ -253,7 +460,15 @@ class PhaseRunner:
                 )
                 if self.raise_on_retryable:
                     raise
-                self.scheduler.schedule(plan_id, target_cmd, retry_delay, attempt=attempt + 1)
+                retry_task_name = f"{plan_id}-p{target_cmd.phase}-a{attempt + 1}"
+                self.scheduler.schedule(
+                    plan_id,
+                    target_cmd,
+                    retry_delay,
+                    attempt=attempt + 1,
+                    plan=plan,
+                    task_name=retry_task_name,
+                )
                 return PhaseExecutionResult(
                     plan_id=plan_id,
                     phase=target_cmd.phase,
@@ -284,7 +499,15 @@ class PhaseRunner:
         next_delay_s: int | None = None
         if target_idx + 1 < len(plan.commands):
             next_cmd = plan.commands[target_idx + 1]
-            self.scheduler.schedule(plan_id, next_cmd, next_cmd.delay_s, attempt=1)
+            next_task_name = f"{plan_id}-p{next_cmd.phase}"
+            self.scheduler.schedule(
+                plan_id,
+                next_cmd,
+                next_cmd.delay_s,
+                attempt=1,
+                plan=plan,
+                task_name=next_task_name,
+            )
             next_phase_num = next_cmd.phase
             next_delay_s = next_cmd.delay_s
             logger.info(
@@ -340,8 +563,11 @@ class PhaseRunner:
 
 
 __all__ = [
+    "DEFAULT_MAX_TOMBSTONES",
     "DEFAULT_RETRY_DELAY_S",
     "DeviceOfflineError",
+    "DuplicateTaskError",
+    "InMemoryPhaseScheduler",
     "MAX_PHASE_RETRIES",
     "PendingPowerOffError",
     "PendingTimerError",
