@@ -10,9 +10,16 @@ from unittest.mock import patch
 
 import httpx
 
-from ac_controller import ACCommandPlan, ACPlanner, ACState, GeminiProvider, LLMError
-from ac_controller.cli import build_parser
-from ac_controller.planner import COMMAND_PLAN_SCHEMA, build_user_prompt, sanitize_state_for_prompt
+from ac_controller.ac.models import ACState
+from ac_controller.planning import (
+    ACCommandPlan,
+    ACPlanner,
+    COMMAND_PLAN_SCHEMA,
+    GeminiProvider,
+    LLMError,
+    build_user_prompt,
+    sanitize_state_for_prompt,
+)
 
 
 def _gemini_response_payload(inner_obj: dict) -> dict:
@@ -102,7 +109,7 @@ class GeminiProviderTests(unittest.TestCase):
             fallback_models=("gemini-3.6-flash",),
             http_client=client,
         )
-        with self.assertLogs("ac_controller.llm", level="WARNING") as logs:
+        with self.assertLogs("ac_controller.planning.llm", level="WARNING") as logs:
             res = provider.generate_json(
                 system_prompt="s",
                 user_prompt="u",
@@ -129,7 +136,7 @@ class GeminiProviderTests(unittest.TestCase):
             fallback_models=("gemini-3.6-flash",),
             http_client=client,
         )
-        with self.assertLogs("ac_controller.llm", level="ERROR"):
+        with self.assertLogs("ac_controller.planning.llm", level="ERROR"):
             with self.assertRaises(LLMError):
                 provider.generate_json(
                     system_prompt="s",
@@ -152,7 +159,7 @@ class GeminiProviderTests(unittest.TestCase):
             fallback_models=("gemini-3.6-flash",),
             http_client=httpx.Client(transport=httpx.MockTransport(handler)),
         )
-        with self.assertLogs("ac_controller.llm", level="ERROR") as logs:
+        with self.assertLogs("ac_controller.planning.llm", level="ERROR") as logs:
             with self.assertRaises(LLMError):
                 provider.generate_json(system_prompt="s", user_prompt="u", response_schema={})
         self.assertEqual(calls, 2)
@@ -344,14 +351,6 @@ class PlannerTests(unittest.TestCase):
         )
         with self.assertRaises(LLMError):
             ACPlanner(provider=provider2).plan("turn on")
-
-    def test_cli_plan_subcommand_parsing(self) -> None:
-        parser = build_parser()
-        args = parser.parse_args(["plan", "turn off in 30 mins", "--with-state", "--json"])
-        self.assertEqual(args.command, "plan")
-        self.assertEqual(args.prompt, "turn off in 30 mins")
-        self.assertTrue(args.with_state)
-        self.assertTrue(args.json)
 
 
 if __name__ == "__main__":

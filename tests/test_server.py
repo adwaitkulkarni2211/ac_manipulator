@@ -7,9 +7,11 @@ from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 
-from ac_controller import ACCommandPlan, ACState, CarrierACError, DeviceOfflineError, InMemoryPhaseScheduler
-from ac_controller.bot import PhaseTaskWorker, TelegramBotService
+from ac_controller.ac import ACState, CarrierACError, DeviceOfflineError
+from ac_controller.execution import InMemoryPhaseScheduler, PhaseTaskWorker
+from ac_controller.planning import ACCommandPlan
 from ac_controller.server import create_app
+from ac_controller.telegram import TelegramBotService
 
 
 class FakeMessenger:

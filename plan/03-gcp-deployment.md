@@ -24,7 +24,7 @@ Deploy `ac_controller`, the Telegram webhook, and the chained phase runner on Go
 
 ### 3. Chained Execution (`Cloud Tasks` Only — No Extra DB/State Bucket)
 - Use a single **Cloud Tasks** queue (`us-central1`, `max_attempts=4` = 1 initial attempt + 3 retries) to run phases one at a time.
-- Implement `CloudTasksScheduler` conforming to `PhaseScheduler` (`ac_controller/executor.py`):
+- Implement `CloudTasksScheduler` at `ac_controller/execution/schedulers/cloud_tasks.py` conforming to `PhaseScheduler` (`ac_controller/execution/schedulers/base.py`):
   - Each Cloud Task's JSON payload carries `{plan_id, phase_number, plan}` directly—no Firestore or `active_plan.json` bucket state is required.
   - `PhaseRunner(..., raise_on_retryable=True).run_phase(...)` executes only the requested `phase_number`:
     - On `RetryablePhaseError` (`DeviceOfflineError` `40000801`, `PendingPowerOffError`, `PendingTimerError`), `/tasks/run-phase` returns **HTTP `503`** so Cloud Tasks retries automatically with backoff (up to 3 retries) while Cloud Run scales to zero in between.

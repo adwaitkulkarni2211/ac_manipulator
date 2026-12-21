@@ -11,16 +11,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .bot import PhaseTaskWorker, TelegramBotService
-from .client import CarrierAC, CarrierACError
+from .ac import CarrierAC, CarrierACError, DP_SPECS
 from .config import get_secret
-from .dps import DP_SPECS
-from .executor import InMemoryPhaseScheduler, PhaseRunner, RecordingScheduler
-from .planner import ACCommandPlan, ACPlanner
-from .telegram import TelegramBotClient, TelegramError
-from .validator import PlanValidationError, validate_plan
+from .execution import InMemoryPhaseScheduler, PhaseRunner, PhaseTaskWorker, RecordingScheduler
+from .planning import ACCommandPlan, ACPlanner, PlanValidationError, validate_plan
+from .telegram import TelegramBotClient, TelegramBotService, TelegramError
 
-logger = logging.getLogger("ac_controller.cli")
+logger = logging.getLogger(__name__)
 
 
 def _parse_kv_pairs(pairs: list[str]) -> dict[str, Any]:

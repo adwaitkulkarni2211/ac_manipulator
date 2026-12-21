@@ -15,28 +15,55 @@ Under the hood, the Carrier Wi-Fi-CMI AC runs on **Tuya** hardware. Instead of t
 ```text
   You (Terminal / Telegram Phone / Webhook)
            │
-           ├──► ac_controller/server.py    ◄── FastAPI (`GET /healthz`, `POST /webhook/telegram`, `POST /tasks/run-phase`)
-           ├──► ac_controller/cli.py       ◄── CLI (`status`, `on`, `off`, `step`, `set`, `plan`, `run-phase`, `local-bot`)
+           ├──► ac_controller/server.py            ◄── FastAPI (`GET /healthz`, `POST /webhook/telegram`, `POST /tasks/run-phase`)
+           ├──► ac_controller/cli.py               ◄── CLI (`status`, `on`, `off`, `step`, `set`, `plan`, `run-phase`, `local-bot`)
            │         │
            │         ▼
-           │    ac_controller/bot.py       ◄── Shared `TelegramBotService` & `PhaseTaskWorker` (allowlist, dedup, alerts)
-           │         └──► ac_controller/telegram.py  ◄── Direct `httpx` Bot API client & `sanitize_outbound_text()`
+           │    ac_controller/telegram/            ◄── `client.py`, `sanitizer.py`, `formatting.py`, `service.py`
+           │         │
+           │         ▼
+           │    ac_controller/execution/           ◄── `runner.py`, `worker.py`, `schedulers/{base.py,local.py}` (+ Step 3 `cloud_tasks.py`)
+           │         │
+           │         ├──► ac_controller/planning/  ◄── `llm.py` (Gemini REST), `planner.py`, `validator.py`
+           │         └──► ac_controller/ac/        ◄── `dps.py` (31 DPs), `models.py` (`ACState`), `client.py` (Tuya Cloud v2.0)
            │
-           ├──► ac_controller/planner.py    ◄── Builds privacy-safe prompt & parses Gemini JSON (`delay_s`, `params`)
-           │         └──► ac_controller/llm.py       ◄── Single-shot Gemini REST client with instant model failover
-           │
-           ├──► ac_controller/validator.py  ◄── Simulates `delay_s` timeline, standby DP rules, timers, & wake buffers
-           │
-           ├──► ac_controller/executor.py   ◄── `PhaseRunner`, `PhaseScheduler`, `InMemoryPhaseScheduler` (tombstones)
-           │
-           ▼
-   ac_controller/client.py     ◄── Single-shot Tuya Cloud v2.0 client + `DeviceOfflineError` (`40000801`) detection
-           │
-           ├──► ac_controller/dps.py        ◄── Holds the 31 DP specs & validates types/bounds
+           └──► ac_controller/config.py            ◄── TOML/GCS config & `.env`/Secret Manager loader
            │
            ▼
    Tuya Cloud OpenAPI (v2.0)
 ```
+
+### Package Layout
+
+```text
+ac_controller/
+├── __init__.py                 # Stable top-level public API re-exports (no FastAPI import)
+├── config.py                   # TOML/GCS config & .env/Secret Manager secrets
+├── cli.py                      # Entrypoint: python -m ac_controller.cli (+ local-bot)
+├── server.py                   # Entrypoint: uvicorn ac_controller.server:app
+├── ac/
+│   ├── dps.py                  # 31 Carrier CMI DP specs & coercion rules
+│   ├── models.py               # Pure ACState dataclass (decoupled from tinytuya)
+│   └── client.py               # CarrierAC, CarrierACError, RetryablePhaseError, DeviceOfflineError
+├── planning/
+│   ├── llm.py                  # LLMProvider protocol, LLMError, GeminiProvider
+│   ├── planner.py              # ACCommandPlan, PlannedCommand, ACPlanner, prompt builder
+│   └── validator.py            # PlanValidationError, ValidatedPlan, validate_plan
+├── execution/
+│   ├── runner.py               # PhaseRunner, results, live hardware guard errors
+│   ├── worker.py               # PhaseTaskWorker (quiet success, retry signaling, failure alerts)
+│   └── schedulers/
+│       ├── base.py             # PhaseScheduler protocol, ScheduledPhase, DuplicateTaskError
+│       ├── local.py            # RecordingScheduler, InMemoryPhaseScheduler
+│       └── cloud_tasks.py      # (Planned Step 3 drop-in for GCP Cloud Tasks)
+└── telegram/
+    ├── client.py               # TelegramMessenger protocol, TelegramError, TelegramBotClient
+    ├── sanitizer.py            # Secret, bot-URL, device-ID, and traceback scrubbers
+    ├── formatting.py           # HELP_TEXT, allowlist parser, status & beep/LED formatters
+    └── service.py              # TelegramBotService (allowlist, dedup, slash & NL routing)
+```
+
+Tests mirror the exact same layout under `tests/` (`tests/ac/`, `tests/planning/`, `tests/execution/`, `tests/telegram/`, plus `tests/test_config.py`, `tests/test_cli.py`, and `tests/test_server.py`).
 
 ---
 
@@ -49,8 +76,8 @@ Timed sequences (like turning the AC on and blanking the front LED 16 seconds la
 - **`params`** (`dict[str, Any]`): Canonical writable Tuya DPs sent in a single `set_properties` call (including `Power` and `step`).
 - **`note`** (`str`): Optional diagnostic explanation.
 
-### Chained Scheduling & Retries (`executor.py`)
-`PhaseRunner` executes **one phase at a time** and delegates future waits to a `PhaseScheduler` protocol (`schedule(plan_id, phase, delay_s, attempt=1, *, plan=None, task_name=None)`, `list_tasks()`, `delete_task(task_name)`, `clear_tasks(exclude_plan_id=...)`):
+### Chained Scheduling & Retries (`execution/`)
+`PhaseRunner` (`execution/runner.py`) executes **one phase at a time** and delegates future waits to a `PhaseScheduler` protocol (`execution/schedulers/base.py`: `schedule(plan_id, phase, delay_s, attempt=1, *, plan=None, task_name=None)`, `list_tasks()`, `delete_task(task_name)`, `clear_tasks(exclude_plan_id=...)`):
 1. **`start_plan()`**: Validates the plan. If `Phase 1.delay_s == 0`, executes Phase 1 immediately; if `Phase 1.delay_s > 0`, enqueues Phase 1 on `PhaseScheduler` with the full `ACCommandPlan` payload and deterministic `task_name` (`{plan_id}-p{phase}`) without touching the AC.
 2. **`run_phase()`**: Enforces live hardware guards (`PendingPowerOffError` before `count_on > 0`; `PendingTimerError` while `count_on > 0` before a delayed `digit_light=False`), issues `ac.set_properties(cmd.params)`, and enqueues `Phase N+1` (with `delay_s = Phase[N+1].delay_s`, full `plan`, and `task_name="{plan_id}-p{next_phase}"`) **only after Phase `N` succeeds**.
 3. **3-Retry Wake/Offline Handling**: If Tuya reports `is_online=False` (stale cache), `PhaseRunner` still attempts the issue; if Tuya returns `40000801` (`DeviceOfflineError`) or a live guard triggers (`RetryablePhaseError`), `PhaseRunner` defers and re-schedules the **same** phase up to 3 retries (`attempt=1..4`) before logging an `ERROR` and aborting remaining phases.
@@ -60,7 +87,7 @@ Timed sequences (like turning the AC on and blanking the front LED 16 seconds la
 
 ## 2.5. Telegram Bot & HTTP Interface
 
-The Telegram integration shares one transport-agnostic domain layer (`ac_controller/bot.py`) across both FastAPI (`ac_controller/server.py`) and local polling (`ac_controller/cli.py local-bot`), using a direct `httpx` client and centralized secret/traceback sanitizer (`ac_controller/telegram.py`).
+The Telegram integration shares one transport-agnostic domain layer (`ac_controller/telegram/service.py` + `ac_controller/execution/worker.py`) across both FastAPI (`ac_controller/server.py`) and local polling (`ac_controller/cli.py local-bot`), using a direct `httpx` client (`telegram/client.py`), reply formatters (`telegram/formatting.py`), and centralized secret/traceback sanitizer (`telegram/sanitizer.py`).
 
 ### HTTP Endpoints (`ac_controller/server.py`)
 - **`GET /healthz`**: Liveness check returning `{"status": "ok"}`.
@@ -77,7 +104,7 @@ The Telegram integration shares one transport-agnostic domain layer (`ac_control
 
 ---
 
-## 3. Hardware Rules Enforced by `validator.py`
+## 3. Hardware Rules Enforced by `planning/validator.py`
 
 1. **Standby DP restriction (`Power=False`)**: The indoor MCU silently ignores operating settings (`temp_set`, `mode`, `windspeed`, `mute`, `turbo`, `eco`, `sleep`, `flexicool`, `vertical_shake`, `horizontal_shake`, `step`) while `Power` is `False` (or alongside `count_on`). `validate_plan()` rejects them unless `Power=True` is in the same phase or they run in a post-wake phase after `count_on` completes.
 2. **Power-on `"CL"` window (16s) & post-`count_on` buffer (80s)**: Every power-on resets `digit_light=True` and shows `"CL"` for ~16s. `validate_plan()` requires `delay_s >= 16` after `Power=True`, and `>= count_on * 60 + 80` seconds after arming `count_on` (accounting for 1-minute MCU tick jitter + `"CL"`), before blanking `digit_light=False`.

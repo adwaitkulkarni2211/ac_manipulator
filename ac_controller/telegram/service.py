@@ -1,4 +1,4 @@
-"""Transport-agnostic Telegram bot command routing and phase task worker."""
+"""Transport-agnostic Telegram bot command routing and planning orchestration."""
 
 from __future__ import annotations
 
@@ -8,112 +8,17 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from .client import ACState, CarrierAC, CarrierACError, RetryablePhaseError
-from .executor import (
-    DEFAULT_RETRY_DELAY_S,
-    MAX_PHASE_RETRIES,
-    DuplicateTaskError,
-    PhaseRunner,
-    PhaseScheduler,
-    ScheduledPhase,
-)
-from .planner import ACCommandPlan, ACPlanner, PlannedCommand
-from .telegram import TelegramError, TelegramMessenger, sanitize_outbound_text
-from .validator import PlanValidationError, validate_plan
+from ac_controller.ac.client import CarrierAC, CarrierACError
+from ac_controller.ac.models import ACState
+from ac_controller.execution.schedulers.base import DuplicateTaskError, PhaseScheduler
+from ac_controller.planning.planner import ACCommandPlan, ACPlanner, PlannedCommand
+from ac_controller.planning.validator import PlanValidationError, validate_plan
 
-logger = logging.getLogger("ac_controller.bot")
+from .client import TelegramMessenger
+from .formatting import HELP_TEXT, format_hardware_notes, format_status_message, parse_allowed_chat_ids
+from .sanitizer import collect_ac_secrets, sanitize_outbound_text
 
-HELP_TEXT = (
-    "Carrier AC Bot Commands:\n"
-    "- /status — Show live AC state and next scheduled task\n"
-    "- /cancel — Clear queued tasks and any active hardware timer\n"
-    "- /off — Turn AC off now and blank standby LED in 2s\n"
-    "- /led_off — Turn display and Wi-Fi LED off\n"
-    "- /help — Show this message\n\n"
-    "Plain-English examples:\n"
-    '- "Turn on at 25C and blank display"\n'
-    '- "Turn off in 30 minutes"\n'
-    '- "Set fan to low and temp to 26"'
-)
-
-
-def parse_allowed_chat_ids(raw: str | Iterable[int | str] | None) -> tuple[int, ...]:
-    """Parse a single chat ID or comma-separated allowlist into unique ordered ints."""
-    if raw is None:
-        return ()
-    tokens: list[str]
-    if isinstance(raw, str):
-        tokens = [part.strip() for part in raw.split(",")]
-    else:
-        tokens = [str(part).strip() for part in raw]
-
-    result: list[int] = []
-    seen: set[int] = set()
-    for token in tokens:
-        if not token:
-            continue
-        chat_id = int(token)
-        if chat_id not in seen:
-            seen.add(chat_id)
-            result.append(chat_id)
-    return tuple(result)
-
-
-def format_hardware_notes(plan: ACCommandPlan) -> list[str]:
-    """Derive concise beep/LED behavior notes from a validated plan's DP sequence."""
-    notes: list[str] = []
-    has_power = any("Power" in cmd.params for cmd in plan.commands)
-    has_led_off = any(cmd.params.get("digit_light") is False for cmd in plan.commands)
-    led_off_seen = False
-    has_silent_after_led_off = False
-    for cmd in plan.commands:
-        if cmd.params.get("Power") is True or cmd.params.get("Power") is False:
-            led_off_seen = False
-        elif led_off_seen and cmd.params and cmd.params.get("digit_light") is not True:
-            has_silent_after_led_off = True
-        if cmd.params.get("digit_light") is False:
-            led_off_seen = True
-
-    if has_power:
-        notes.append("Power changes beep once and reset the display LED on.")
-    if has_led_off:
-        notes.append("Blanking the LED (digit_light=False) beeps once.")
-    if has_silent_after_led_off:
-        notes.append("Updates sent while the LED is off run silently (0 beeps).")
-    elif not has_power and not has_led_off and plan.commands:
-        notes.append("No beep if the display LED is already off.")
-    return notes
-
-
-def format_status_message(
-    state: ACState,
-    pending_tasks: list[ScheduledPhase],
-    *,
-    now_epoch_s: float,
-) -> str:
-    """Format a concise Telegram `/status` reply."""
-    power_label = "ON" if state.power is True else ("OFF" if state.power is False else "Unknown")
-    lines = [
-        f"AC Status: {power_label} (online={state.online})",
-        f"Temp: {state.temp_set}C target | {state.temp_current}C room",
-        f"Mode: {state.mode} | Fan: {state.fan_speed}",
-        f"LED (digit_light): {state.digit_light}",
-        f"Timers: count_on={state.count_on_min or 0}m | count_off={state.count_off_min or 0}m",
-    ]
-    if pending_tasks:
-        nxt = pending_tasks[0]
-        if nxt.run_at_epoch_s is not None:
-            wait_s = max(0, int(round(nxt.run_at_epoch_s - now_epoch_s)))
-            wait_label = f"in {wait_s}s"
-        else:
-            wait_label = f"delay_s={nxt.delay_s}s"
-        lines.append(
-            f"Next scheduled ({len(pending_tasks)} pending): "
-            f"{nxt.plan_id} phase {nxt.phase.phase} {wait_label} {json.dumps(nxt.phase.params)}"
-        )
-    else:
-        lines.append("Next scheduled: none")
-    return "\n".join(lines)
+logger = logging.getLogger(__name__)
 
 
 class TelegramBotService:
@@ -141,12 +46,7 @@ class TelegramBotService:
         self.primary_chat_id: int | None = self.allowed_chat_ids[0] if self.allowed_chat_ids else None
 
     def _known_secrets(self) -> tuple[str, ...]:
-        values: list[str] = list(self._extra_secrets)
-        for attr in ("device_id", "access_id", "access_secret"):
-            val = getattr(self.ac, attr, "")
-            if isinstance(val, str) and val.strip():
-                values.append(val.strip())
-        return tuple(values)
+        return collect_ac_secrets(self.ac, self._extra_secrets)
 
     def _reply(self, chat_id: int, text: str) -> None:
         safe = sanitize_outbound_text(text, secrets=self._known_secrets())
@@ -397,193 +297,4 @@ class TelegramBotService:
         }
 
 
-class PhaseTaskWorker:
-    """Executes one scheduled phase quietly on success and alerts Telegram only on permanent failure."""
-
-    def __init__(
-        self,
-        *,
-        ac: CarrierAC,
-        scheduler: PhaseScheduler,
-        messenger: TelegramMessenger,
-        alert_chat_id: int | str | None,
-        max_retries: int = MAX_PHASE_RETRIES,
-        base_retry_delay_s: int = DEFAULT_RETRY_DELAY_S,
-        check_guards: bool = True,
-        secrets: Iterable[str] = (),
-    ) -> None:
-        self.ac = ac
-        self.scheduler = scheduler
-        self.messenger = messenger
-        self.alert_chat_id = alert_chat_id
-        self.max_retries = max(0, max_retries)
-        self.base_retry_delay_s = max(0, base_retry_delay_s)
-        self.check_guards = check_guards
-        self._extra_secrets = tuple(str(s) for s in secrets if s)
-
-    def _known_secrets(self) -> tuple[str, ...]:
-        values: list[str] = list(self._extra_secrets)
-        for attr in ("device_id", "access_id", "access_secret"):
-            val = getattr(self.ac, attr, "")
-            if isinstance(val, str) and val.strip():
-                values.append(val.strip())
-        return tuple(values)
-
-    def _send_failure_alert(
-        self,
-        plan_id: str,
-        phase_number: int,
-        attempt: int,
-        exc: Exception,
-        *,
-        exhausted: bool,
-    ) -> None:
-        if self.alert_chat_id is None:
-            logger.warning(
-                "No alert_chat_id configured; skipping Telegram failure alert for plan=%s phase=%d.",
-                plan_id,
-                phase_number,
-            )
-            return
-
-        safe_err = sanitize_outbound_text(str(exc), secrets=self._known_secrets())
-        if not safe_err or safe_err == "[traceback omitted]":
-            safe_err = "See server logs for diagnostics."
-        reason_label = (
-            f"after {attempt} attempts (retries exhausted)"
-            if exhausted
-            else f"on attempt {attempt} (non-retryable error)"
-        )
-        msg = (
-            f"AC scheduled phase failed permanently ({reason_label}).\n"
-            f"Plan: {plan_id} | Phase: {phase_number}\n"
-            f"Reason: {safe_err}"
-        )
-        safe_msg = sanitize_outbound_text(msg, secrets=self._known_secrets())
-        try:
-            self.messenger.send_message(self.alert_chat_id, safe_msg)
-        except TelegramError as alert_exc:
-            logger.error(
-                "Failed to send Telegram failure alert for plan=%s phase=%d: %s",
-                plan_id,
-                phase_number,
-                alert_exc,
-            )
-        except Exception as alert_exc:
-            logger.error(
-                "Unexpected error sending Telegram failure alert for plan=%s phase=%d: %s",
-                plan_id,
-                phase_number,
-                alert_exc,
-                exc_info=True,
-            )
-
-    def execute(
-        self,
-        payload: dict[str, Any],
-        *,
-        external_retries: bool = True,
-    ) -> dict[str, Any]:
-        """Execute one phase payload using PhaseRunner."""
-        plan_id = str(payload["plan_id"])
-        phase_number = int(payload["phase_number"])
-        attempt = int(payload.get("attempt", 1))
-        raw_plan = payload["plan"]
-        plan_obj = raw_plan if isinstance(raw_plan, ACCommandPlan) else ACCommandPlan.from_dict(raw_plan)
-
-        runner = PhaseRunner(
-            self.ac,
-            self.scheduler,
-            max_retries=self.max_retries,
-            base_retry_delay_s=self.base_retry_delay_s,
-            check_guards=self.check_guards,
-            raise_on_retryable=external_retries,
-        )
-
-        try:
-            res = runner.run_phase(plan_id, plan_obj, phase_number=phase_number, attempt=attempt)
-        except RetryablePhaseError as exc:
-            retries_used = attempt - 1
-            if external_retries and retries_used < self.max_retries:
-                logger.warning(
-                    "Phase worker returning retryable status: plan=%s phase=%d attempt=%d/%d",
-                    plan_id,
-                    phase_number,
-                    attempt,
-                    self.max_retries + 1,
-                )
-                return {
-                    "status": "retryable",
-                    "plan_id": plan_id,
-                    "phase": phase_number,
-                    "attempt": attempt,
-                    "error": sanitize_outbound_text(str(exc), secrets=self._known_secrets()),
-                }
-
-            logger.error(
-                "Phase worker permanent failure (retries exhausted): plan=%s phase=%d attempt=%d error=%s",
-                plan_id,
-                phase_number,
-                attempt,
-                exc,
-            )
-            self._send_failure_alert(plan_id, phase_number, attempt, exc, exhausted=True)
-            return {
-                "status": "failed_permanently",
-                "plan_id": plan_id,
-                "phase": phase_number,
-                "attempt": attempt,
-                "error": sanitize_outbound_text(str(exc), secrets=self._known_secrets()),
-            }
-        except Exception as exc:
-            logger.error(
-                "Phase worker permanent failure (non-retryable): plan=%s phase=%d attempt=%d error=%s",
-                plan_id,
-                phase_number,
-                attempt,
-                exc,
-                exc_info=True,
-            )
-            self._send_failure_alert(plan_id, phase_number, attempt, exc, exhausted=False)
-            return {
-                "status": "failed_permanently",
-                "plan_id": plan_id,
-                "phase": phase_number,
-                "attempt": attempt,
-                "error": sanitize_outbound_text(str(exc), secrets=self._known_secrets()),
-            }
-
-        if res.status == "deferred":
-            return {
-                "status": "deferred",
-                "plan_id": plan_id,
-                "phase": phase_number,
-                "attempt": attempt,
-                "retry_delay_s": res.retry_delay_s,
-            }
-
-        logger.info(
-            "Phase worker completed quietly: plan=%s phase=%d next_phase=%s next_delay_s=%s",
-            plan_id,
-            phase_number,
-            res.next_phase,
-            res.next_delay_s,
-        )
-        return {
-            "status": "completed",
-            "plan_id": plan_id,
-            "phase": phase_number,
-            "attempt": attempt,
-            "next_phase": res.next_phase,
-            "next_delay_s": res.next_delay_s,
-        }
-
-
-__all__ = [
-    "HELP_TEXT",
-    "PhaseTaskWorker",
-    "TelegramBotService",
-    "format_hardware_notes",
-    "format_status_message",
-    "parse_allowed_chat_ids",
-]
+__all__ = ["TelegramBotService"]

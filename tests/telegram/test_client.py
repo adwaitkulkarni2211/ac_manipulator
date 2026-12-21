@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from unittest.mock import patch
 
 import httpx
 
-from ac_controller.telegram import (
-    TelegramBotClient,
-    TelegramError,
-    redact_bot_token,
-    sanitize_outbound_text,
-)
+from ac_controller.telegram.client import TelegramBotClient, TelegramError
+from ac_controller.telegram.sanitizer import redact_bot_token, sanitize_outbound_text
 
 
 class TelegramTests(unittest.TestCase):
@@ -66,8 +63,6 @@ class TelegramTests(unittest.TestCase):
         seen: list[tuple[str, dict]] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            import json
-
             body = json.loads(request.content.decode("utf-8"))
             seen.append((str(request.url), body))
             if str(request.url).endswith("/sendMessage"):
@@ -82,7 +77,7 @@ class TelegramTests(unittest.TestCase):
             "111222333:AAHtestTokenValue123456789",
             http_client=httpx.Client(transport=httpx.MockTransport(handler)),
         )
-        with self.assertLogs("ac_controller.telegram", level="INFO") as logs:
+        with self.assertLogs("ac_controller.telegram.client", level="INFO") as logs:
             res = client.send_message(42, "hello")
             updates = client.get_updates(offset=10, timeout=2)
             deleted = client.delete_webhook(drop_pending_updates=True)
@@ -105,7 +100,7 @@ class TelegramTests(unittest.TestCase):
             token,
             http_client=httpx.Client(transport=httpx.MockTransport(fail_handler)),
         )
-        with self.assertLogs("ac_controller.telegram", level="ERROR") as logs:
+        with self.assertLogs("ac_controller.telegram.client", level="ERROR") as logs:
             with self.assertRaises(TelegramError) as ctx:
                 client.send_message(1, "hi")
         self.assertNotIn(token, str(ctx.exception))
@@ -119,7 +114,7 @@ class TelegramTests(unittest.TestCase):
             token,
             http_client=httpx.Client(transport=httpx.MockTransport(conflict_handler)),
         )
-        with self.assertLogs("ac_controller.telegram", level="ERROR") as logs409:
+        with self.assertLogs("ac_controller.telegram.client", level="ERROR") as logs409:
             with self.assertRaises(TelegramError):
                 client409.get_updates(timeout=1)
         self.assertIn("--delete-webhook", "\n".join(logs409.output))

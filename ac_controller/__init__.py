@@ -1,9 +1,8 @@
 """Carrier Wi-Fi AC controller package powered by Tuya Cloud v2.0."""
 
-from .client import ACState, CarrierAC, CarrierACError, DeviceOfflineError, RetryablePhaseError
+from .ac import ACState, CarrierAC, CarrierACError, DP_BY_CODE, DPSpec, DeviceOfflineError, RetryablePhaseError
 from .config import ConfigError, clear_config_cache, get_config, get_secret, load_config
-from .dps import DP_BY_CODE, DPSpec
-from .executor import (
+from .execution import (
     DEFAULT_RETRY_DELAY_S,
     MAX_PHASE_RETRIES,
     DuplicateTaskError,
@@ -13,13 +12,29 @@ from .executor import (
     PhaseExecutionResult,
     PhaseRunner,
     PhaseScheduler,
+    PhaseTaskWorker,
     PlanStartResult,
     RecordingScheduler,
     ScheduledPhase,
 )
-from .llm import GeminiProvider, LLMError, LLMProvider
-from .planner import ACCommandPlan, ACPlanner, PlannedCommand
-from .validator import PlanValidationError, ValidatedPlan, validate_plan
+from .planning import (
+    ACCommandPlan,
+    ACPlanner,
+    GeminiProvider,
+    LLMError,
+    LLMProvider,
+    PlanValidationError,
+    PlannedCommand,
+    ValidatedPlan,
+    validate_plan,
+)
+from .telegram import (
+    TelegramBotClient,
+    TelegramBotService,
+    TelegramError,
+    TelegramMessenger,
+    sanitize_outbound_text,
+)
 
 __all__ = [
     "ACCommandPlan",
@@ -43,16 +58,22 @@ __all__ = [
     "PhaseExecutionResult",
     "PhaseRunner",
     "PhaseScheduler",
+    "PhaseTaskWorker",
     "PlanStartResult",
     "PlanValidationError",
     "PlannedCommand",
     "RecordingScheduler",
     "RetryablePhaseError",
     "ScheduledPhase",
+    "TelegramBotClient",
+    "TelegramBotService",
+    "TelegramError",
+    "TelegramMessenger",
     "ValidatedPlan",
     "clear_config_cache",
     "get_config",
     "get_secret",
     "load_config",
+    "sanitize_outbound_text",
     "validate_plan",
 ]

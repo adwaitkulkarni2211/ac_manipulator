@@ -9,11 +9,12 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .client import ACState
-from .config import get_config
+from ac_controller.ac.models import ACState
+from ac_controller.config import get_config
+
 from .llm import GeminiProvider, LLMError, LLMProvider
 
-logger = logging.getLogger("ac_controller.planner")
+logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEZONE = "Asia/Kolkata"
 VALID_PLAN_STATUSES = ("ok", "clarification_needed", "unsupported")
@@ -271,3 +272,16 @@ class ACPlanner:
         )
         logger.info("Parsed LLM plan JSON: %s", json.dumps(raw, indent=2))
         return ACCommandPlan.from_dict(raw)
+
+
+__all__ = [
+    "ACCommandPlan",
+    "ACPlanner",
+    "COMMAND_PLAN_SCHEMA",
+    "DEFAULT_TIMEZONE",
+    "PlannedCommand",
+    "VALID_PLAN_STATUSES",
+    "build_user_prompt",
+    "resolve_timezone",
+    "sanitize_state_for_prompt",
+]

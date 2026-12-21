@@ -9,14 +9,13 @@ from typing import Any
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
-from .bot import PhaseTaskWorker, TelegramBotService
-from .client import CarrierAC
+from .ac import CarrierAC
 from .config import get_secret
-from .executor import InMemoryPhaseScheduler, PhaseScheduler
-from .planner import ACPlanner
-from .telegram import TelegramBotClient
+from .execution import InMemoryPhaseScheduler, PhaseScheduler, PhaseTaskWorker
+from .planning import ACPlanner
+from .telegram import TelegramBotClient, TelegramBotService
 
-logger = logging.getLogger("ac_controller.server")
+logger = logging.getLogger(__name__)
 
 
 def _build_default_runtime(
