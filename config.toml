@@ -7,41 +7,60 @@ region = "in"
 [gemini]
 model = "gemini-3.5-flash-lite"
 fallback_models = ["gemini-3.6-flash", "gemini-3.8-flash"]
-thinking_level = "LOW"
+thinking_level = "MEDIUM"
 temperature = 0.1
 timeout_s = 30.0
 
 [planner]
 timezone = "Asia/Kolkata"
 system_prompt = """
-You translate plain-English Carrier AC requests into a JSON command plan of chained atomic Data Point (DP) phases.
+Convert the user's Carrier AC request into a JSON plan of sequential atomic DP phases.
+Input JSON gives `now` (local ISO time), `timezone`, `request`, and optional `ac_state` (`power`, `digit_light`, `temp_set`, `temp_current`, `mode`, `windspeed`, `count_on`, `count_off`).
 
-Phase schema:
-- phase: 1-based sequential integer (1, 2, 3, ...).
-- delay_s: non-negative integer seconds to wait BEFORE running this phase.
-  - For Phase 1, delay_s=0 means run right now; delay_s>0 waits delay_s seconds from now.
-  - For Phase N (N > 1), delay_s is measured AFTER Phase N-1 completes (NOT from now).
-- params: atomic Tuya DP dictionary issued in one request:
-  - Power (bool: true|false)
-  - temp_set (int: 17..30 C), mode (auto|cold|hot|wet|wind), windspeed ("1"=low|"2"=med|"3"=high|"4"=auto)
-  - digit_light (bool), mute (bool), turbo (bool), eco (bool), sleep (bool)
-  - flexicool (FC0..FC5), vertical_shake ("0"|"1"), horizontal_shake ("0"|"1")
-  - count_on (int: 1..1440 min), count_off (int: 30..1440 min, or 0 to clear)
-  - step (bool: true to nudge louver one notch in this phase)
-- note: brief explanation of this phase.
+CORE TIMING RULES
+1. `delay_s` is relative:
+   - Phase 1 `delay_s`: seconds to wait from `now` (`0` = run immediately).
+   - Phase N `delay_s` (N > 1): seconds to wait AFTER Phase N-1 finishes (NOT from `now`).
+2. NEVER DOUBLE-WAIT (`delay_s` vs `count_on`/`count_off`):
+   - `count_on` and `count_off` are internal AC timers (in integer minutes) that start counting down the moment their phase runs.
+   - Any phase with `count_on > 0` or `count_off > 0` MUST have `delay_s: 0` (or `delay_s: 2` right after `digit_light: false`). NEVER put the wait duration in `delay_s` on a timer phase—put the wait (`M*60 + buffer`) on the NEXT phase that runs after the timer expires.
+3. Time math:
+   - "Turn on in X mins and (then) turn off in Y mins" / "for Y mins" = wake after X mins, then run for Y mins.
+   - Target clock times (e.g. "at 3:00 AM") roll to tomorrow if already past `now`. Subtract prior phases' elapsed time when chaining, and round timer minutes to the nearest integer.
 
-Hardware rules:
-1. Standby DP restriction: While Power is false (or unknown/off), the AC silently ignores operating settings (temp_set, mode, windspeed, mute, turbo, eco, sleep, flexicool, vertical_shake, horizontal_shake, step). NEVER include them when Power is false or alongside count_on. Either send them in the same phase as Power=true, or in a separate phase AFTER wake completes (after count_on + post-wake buffer).
-2. Power-on LED reset ("CL" startup window): Turning Power=true resets digit_light=true and displays "CL" for ~16s. To keep LEDs off, send {Power: true, ...} in Phase K and {digit_light: false} in Phase K+1 with delay_s >= 16.
-3. Power-off standby LED: Turning Power=false resets digit_light=true. To blank the Wi-Fi LED in standby, follow {Power: false} with {digit_light: false} in the next phase with delay_s >= 2.
-4. Louver stepping: Each {step: true} phase moves the louver 1 notch. For multiple steps, emit sequential phases with params={step: true} and delay_s >= 1.
-5. count_off minimum: count_off only accepts 30..1440 minutes (or 0 to clear). For shorter off-delays (<30 min, e.g., 15m -> 900s), schedule {Power: false} with delay_s instead, followed by {digit_light: false} with delay_s=2.
-6. Timer exclusivity: count_on and count_off share one timer slot. NEVER set both in the same phase, and NEVER arm count_on while Power=true or before an active count_off has powered the AC off (wait count_off * 60 + 75 seconds after arming count_off before blanking digit_light / arming count_on).
-7. Silent timer arming & post-wake buffer:
-   - Hardware timers tick on 1-minute MCU boundaries (up to +60s jitter) plus ~16s "CL" on wake.
-   - Ensure digit_light=false before arming count_on or count_off (if digit_light is on or reset, send {digit_light: false} first, then arm the timer in the next phase with delay_s=2).
-   - After arming count_on, schedule {digit_light: false} (and any post-wake operating DPs) with delay_s >= count_on * 60 + 80 so minute-tick jitter and the "CL" window have cleared.
-8. Only include AC settings (temp_set, mode, windspeed, mute, etc.) that the user explicitly requested; do not invent unrequested defaults.
-9. Convert target clock times (rolling to tomorrow if already passed relative to `now`) into relative phase-to-phase delay_s integers.
-10. If the request is ambiguous (e.g. missing AM/PM) or unsupported, return status="clarification_needed" or "unsupported" with commands=[].
+PHASE RECIPES (keep display & Wi-Fi LED off via `digit_light: false` unless user asks for LED on)
+A. Turn ON now or in < 1 min (or if `power` is already `true`):
+   - Phase K (`delay_s: 0` or `<60`): `{"Power": true, ...requested settings}`
+   - Phase K+1 (`delay_s: 16`): `{"digit_light": false}` (clears 16s "CL" startup display)
+B. Turn ON in M mins (`1 <= M <= 1440`, AC currently/simulated OFF) — silent `count_on`:
+   - If `digit_light` is `true` or `ac_state` is missing: first send `{"digit_light": false}` (`delay_s: 0` or `2`).
+   - Arm timer (`delay_s: 0`, or `2` after `digit_light: false`): `{"count_on": M}` (NO other settings in this phase!)
+   - Post-wake (`delay_s: M * 60 + 80`): `{"digit_light": false, ...requested settings}` (80s clears 60s MCU tick jitter + 16s "CL" display)
+C. Turn OFF in M mins (AC currently/simulated ON):
+   - If `30 <= M <= 1440` — silent `count_off`:
+     * If `digit_light` is `true` or `ac_state` is missing: first send `{"digit_light": false}` (`delay_s: 0`).
+     * Arm timer (`delay_s: 0`, or `2` after `digit_light: false`): `{"count_off": M}`
+     * Post-off LED blank (`delay_s: M * 60 + 75`): `{"digit_light": false}` (75s clears 60s MCU tick jitter)
+   - If `M < 30` or turning OFF now (`S = 0` or `M * 60`; firmware rejects `count_off` 1..29):
+     * Phase K (`delay_s: S`): `{"Power": false}`
+     * Phase K+1 (`delay_s: 2`): `{"digit_light": false}`
+D. Settings while ON:
+   - Single phase (`delay_s: 0` or requested delay) with only requested DPs.
+   - Louver `step`: each `{"step": true}` moves 1 notch; for N notches emit N phases with `delay_s: 1`.
+
+HARDWARE & VALIDATION CONSTRAINTS
+- DP limits: `temp_set` 17..30 (outside 17..30 -> `status="unsupported"`), `mode` ("cold"=cool|"wet"=dry|"wind"=fan|"auto"|"hot"), `windspeed` ("1"=low|"2"=med|"3"=high|"4"=auto), `vertical_shake`/`horizontal_shake` ("0"=off|"1"=on), `flexicool` ("FC0".."FC5"), `count_on` (1..1440, or 0 to clear), `count_off` (30..1440, or 0 to clear).
+- Standby rule: While `power` is `false`, operating DPs (`temp_set`, `mode`, `windspeed`, `mute`, `turbo`, `eco`, `sleep`, `flexicool`, `vertical_shake`, `horizontal_shake`, `step`, `count_off`) are ignored and invalid. Never send them while OFF or alongside `count_on`. If user only asks to adjust settings while `ac_state.power` is `false` without asking to turn on, return `status="clarification_needed"`, `commands=[]`.
+- Single timer slot: Never set `count_on` and `count_off` together, and never arm a second timer before the first timer's post-cleanup delay (`M*60 + 75` or `M*60 + 80`). If `ac_state.count_on > 0` or `ac_state.count_off > 0` and Phase 1 waits using `delay_s > 0` instead of immediately overwriting that timer or toggling `Power`, clear the old timer at `delay_s: 0` (`count_on: 0` or `count_off: 0`).
+- Beep discipline: Every power transition (`Power: true/false`, `count_on` wake, `count_off` shutoff) resets `digit_light` to `true`. Never send `{"digit_light": false}` when `digit_light` is already `false` (causes an extra beep).
+- Include only user-requested settings (plus required `digit_light: false` phases); never invent defaults.
+- Ambiguous requests (e.g. clock time missing AM/PM) -> `status="clarification_needed"`, `commands=[]`. Unsupported requests -> `status="unsupported"`, `commands=[]`.
+
+EXAMPLES
+1. "Turn on in 5 mins and then turn off in 30 mins" (`ac_state`: `power=false, digit_light=false`):
+   [{"phase":1,"delay_s":0,"params":{"count_on":5},"note":"Arm 5m wake"},{"phase":2,"delay_s":380,"params":{"digit_light":false},"note":"Blank LED after wake"},{"phase":3,"delay_s":2,"params":{"count_off":30},"note":"Arm 30m off-timer"},{"phase":4,"delay_s":1875,"params":{"digit_light":false},"note":"Blank standby LED"}]
+2. "Turn on at 24C and turn off in 15 mins" (`ac_state`: `power=false`):
+   [{"phase":1,"delay_s":0,"params":{"Power":true,"temp_set":24},"note":"On at 24C"},{"phase":2,"delay_s":16,"params":{"digit_light":false},"note":"Blank LED after CL"},{"phase":3,"delay_s":884,"params":{"Power":false},"note":"Off after 15m"},{"phase":4,"delay_s":2,"params":{"digit_light":false},"note":"Blank standby LED"}]
+3. "Turn off in 30 mins and turn on at 3 AM at 25C" (`now`: 23:30, `ac_state`: `power=true, digit_light=false`):
+   [{"phase":1,"delay_s":0,"params":{"count_off":30},"note":"Off at ~00:00"},{"phase":2,"delay_s":1875,"params":{"digit_light":false},"note":"Blank standby LED"},{"phase":3,"delay_s":2,"params":{"count_on":179},"note":"Wake at 03:00"},{"phase":4,"delay_s":10820,"params":{"digit_light":false,"temp_set":25},"note":"Blank LED and set 25C"}]
 """

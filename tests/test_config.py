@@ -35,7 +35,7 @@ class ConfigAndSecretsTests(unittest.TestCase):
         self.assertEqual(cfg["tuya"]["region"], "in")
         self.assertEqual(cfg["gemini"]["model"], "gemini-3.5-flash-lite")
         self.assertEqual(cfg["gemini"]["fallback_models"], ["gemini-3.6-flash", "gemini-3.8-flash"])
-        self.assertEqual(cfg["gemini"]["thinking_level"], "LOW")
+        self.assertEqual(cfg["gemini"]["thinking_level"], "MEDIUM")
         self.assertEqual(cfg["planner"]["timezone"], "Asia/Kolkata")
         self.assertIn("count_off", cfg["planner"]["system_prompt"])
 
@@ -83,7 +83,7 @@ region = "eu"
 [gemini]
 model = "gemini-3.6-flash"
 fallback_models = ["gemini-3.5-flash-lite"]
-thinking_level = "LOW"
+thinking_level = "MEDIUM"
 
 [planner]
 timezone = "Asia/Kolkata"
