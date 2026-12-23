@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
 from ac_controller.ac import ACState, CarrierACError, DeviceOfflineError
-from ac_controller.execution import InMemoryPhaseScheduler, PhaseTaskWorker
+from ac_controller.execution import CloudTasksScheduler, InMemoryPhaseScheduler, PhaseTaskWorker
 from ac_controller.planning import ACCommandPlan
-from ac_controller.server import create_app
+from ac_controller.server import OIDCTaskVerifier, build_default_scheduler, create_app
 from ac_controller.telegram import TelegramBotService
 
 
@@ -24,7 +25,7 @@ class FakeMessenger:
 
 
 class ServerTests(unittest.TestCase):
-    def _make_app(self):
+    def _make_app(self, *, task_auth_verifier=None):
         ac = MagicMock()
         ac.device_id = "dev-id-secret"
         ac.access_id = "acc-id"
@@ -55,6 +56,7 @@ class ServerTests(unittest.TestCase):
             phase_worker=phase_worker,
             webhook_secret="hook-secret-123",
             scheduler=scheduler,
+            task_auth_verifier=task_auth_verifier,
         )
         return TestClient(app), ac, planner, scheduler, messenger
 
@@ -159,6 +161,148 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(resp_ok.json()["next_phase"], 2)
         self.assertEqual(len(messenger.sent), 2)  # No new Telegram message
         self.assertEqual([t.task_name for t in scheduler.list_tasks()], ["u10-p2"])
+
+    def test_run_phase_oidc_verifier_rejects_bad_auth_and_accepts_valid(self) -> None:
+        raw_token = "eyJhbGciOiJSUzI1NiJ9.secret-jwt-payload.sig"
+        expected_sa = "ac-controller-runtime@ac-manipulator.iam.gserviceaccount.com"
+        expected_aud = "https://ac-controller-123.asia-south1.run.app/tasks/run-phase"
+
+        def fake_verify(token: str, audience: str) -> dict:
+            if audience != expected_aud or token != raw_token:
+                raise ValueError("bad token")
+            return {
+                "iss": "https://accounts.google.com",
+                "email": expected_sa,
+                "email_verified": True,
+            }
+
+        verifier = OIDCTaskVerifier(
+            audience=expected_aud,
+            service_account_email=expected_sa,
+            token_verifier=fake_verify,
+        )
+        client, ac, _, scheduler, _ = self._make_app(task_auth_verifier=verifier)
+        plan = ACCommandPlan.from_dict(
+            {
+                "status": "ok",
+                "summary": "Turn on",
+                "commands": [{"phase": 1, "delay_s": 0, "params": {"Power": True}}],
+            }
+        )
+        body = {"plan_id": "oidc-1", "phase_number": 1, "plan": plan.to_dict()}
+
+        # Missing header -> 401
+        with self.assertLogs("ac_controller.server", level="WARNING") as logs_missing:
+            r_missing = client.post("/tasks/run-phase", json=body)
+        self.assertEqual(r_missing.status_code, 401)
+        ac.set_properties.assert_not_called()
+        self.assertIn("Authorization Bearer", "\n".join(logs_missing.output))
+
+        # Invalid token -> 401 (raw token redacted from logs)
+        with self.assertLogs("ac_controller.server", level="WARNING") as logs_bad:
+            r_bad = client.post(
+                "/tasks/run-phase",
+                json=body,
+                headers={"Authorization": "Bearer wrong-secret-token"},
+            )
+        self.assertEqual(r_bad.status_code, 401)
+        self.assertNotIn("wrong-secret-token", "\n".join(logs_bad.output))
+        ac.set_properties.assert_not_called()
+
+        # Wrong service account -> 403
+        wrong_sa_verifier = OIDCTaskVerifier(
+            audience=expected_aud,
+            service_account_email=expected_sa,
+            token_verifier=lambda tok, aud: {
+                "iss": "https://accounts.google.com",
+                "email": "attacker@evil.iam.gserviceaccount.com",
+                "email_verified": True,
+            },
+        )
+        client_wrong_sa, ac2, *_ = self._make_app(task_auth_verifier=wrong_sa_verifier)
+        with self.assertLogs("ac_controller.server", level="WARNING") as logs_sa:
+            r_sa = client_wrong_sa.post(
+                "/tasks/run-phase",
+                json=body,
+                headers={"Authorization": f"Bearer {raw_token}"},
+            )
+        self.assertEqual(r_sa.status_code, 403)
+        self.assertIn("unauthorized OIDC service account", "\n".join(logs_sa.output))
+        ac2.set_properties.assert_not_called()
+
+        # Unverified email -> 403
+        unverified_verifier = OIDCTaskVerifier(
+            audience=expected_aud,
+            service_account_email=expected_sa,
+            token_verifier=lambda tok, aud: {
+                "iss": "https://accounts.google.com",
+                "email": expected_sa,
+                "email_verified": False,
+            },
+        )
+        client_unverified, ac3, *_ = self._make_app(task_auth_verifier=unverified_verifier)
+        with self.assertLogs("ac_controller.server", level="WARNING"):
+            r_unv = client_unverified.post(
+                "/tasks/run-phase",
+                json=body,
+                headers={"Authorization": f"Bearer {raw_token}"},
+            )
+        self.assertEqual(r_unv.status_code, 403)
+        ac3.set_properties.assert_not_called()
+
+        # Valid OIDC token -> 200 and executes phase
+        with self.assertLogs("ac_controller.server", level="INFO") as logs_ok:
+            r_ok = client.post(
+                "/tasks/run-phase",
+                json=body,
+                headers={"Authorization": f"Bearer {raw_token}"},
+            )
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertEqual(r_ok.json()["status"], "completed")
+        ac.set_properties.assert_called_once_with({"Power": True})
+        self.assertNotIn(raw_token, "\n".join(logs_ok.output))
+        self.assertEqual(scheduler.list_tasks(), [])
+
+    def test_run_phase_fails_closed_when_k_service_set_without_oidc_env(self) -> None:
+        client, ac, *_ = self._make_app()
+        with patch.dict(
+            os.environ,
+            {
+                "K_SERVICE": "ac-controller",
+                "CLOUD_TASKS_OIDC_SERVICE_ACCOUNT": "",
+                "CLOUD_TASKS_OIDC_AUDIENCE": "",
+                "CLOUD_TASKS_TARGET_URL": "",
+            },
+            clear=False,
+        ):
+            with self.assertLogs("ac_controller.server", level="ERROR") as logs:
+                resp = client.post(
+                    "/tasks/run-phase",
+                    json={"plan_id": "x", "phase_number": 1, "plan": {}},
+                )
+        self.assertEqual(resp.status_code, 500)
+        self.assertIn("Fail-closed", "\n".join(logs.output))
+        ac.set_properties.assert_not_called()
+
+    def test_build_default_scheduler_selection(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertLogs("ac_controller.server", level="INFO") as logs_local:
+                sched_local = build_default_scheduler()
+        self.assertIsInstance(sched_local, InMemoryPhaseScheduler)
+        self.assertIn("InMemoryPhaseScheduler", "\n".join(logs_local.output))
+
+        cloud_env = {
+            "GCP_PROJECT_ID": "ac-manipulator",
+            "GCP_REGION": "asia-south1",
+            "CLOUD_TASKS_QUEUE": "ac-phase-queue",
+            "CLOUD_TASKS_TARGET_URL": "https://ac.run.app/tasks/run-phase",
+            "CLOUD_TASKS_OIDC_SERVICE_ACCOUNT": "sa@ac-manipulator.iam.gserviceaccount.com",
+        }
+        with patch.dict(os.environ, cloud_env, clear=True):
+            with self.assertLogs("ac_controller.server", level="INFO") as logs_cloud:
+                sched_cloud = build_default_scheduler()
+        self.assertIsInstance(sched_cloud, CloudTasksScheduler)
+        self.assertIn("CloudTasksScheduler", "\n".join(logs_cloud.output))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,109 @@
+name: Deploy to GCP
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  GCP_REGION: ${{ vars.GCP_REGION }}
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  IMAGE_URI: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/ac-controller/app:${{ github.sha }}
+  TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+  TF_VAR_region: ${{ vars.GCP_REGION }}
+  TF_VAR_image_uri: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/ac-controller/app:${{ github.sha }}
+  TF_VAR_telegram_allowed_chat_id: ${{ vars.TELEGRAM_ALLOWED_CHAT_ID }}
+
+jobs:
+  deploy:
+    name: Test, Build, Apply & Register Webhook
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run offline unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Initialize Terraform remote GCS backend
+        working-directory: infra
+        run: terraform init -backend-config="bucket=${TF_STATE_BUCKET}"
+
+      - name: Ensure Artifact Registry repository exists
+        working-directory: infra
+        run: terraform apply -input=false -auto-approve -target=google_artifact_registry_repository.app
+
+      - name: Configure Docker auth for Artifact Registry
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Build and push container image
+        run: |
+          docker build -t "${IMAGE_URI}" .
+          docker push "${IMAGE_URI}"
+
+      - name: Apply Terraform infrastructure
+        working-directory: infra
+        run: terraform apply -input=false -auto-approve
+
+      - name: Read deployed Cloud Run service URL
+        id: tf-out
+        working-directory: infra
+        run: echo "service_url=$(terraform output -raw service_url)" >> "$GITHUB_OUTPUT"
+
+      - name: Verify /healthz endpoint
+        env:
+          SERVICE_URL: ${{ steps.tf-out.outputs.service_url }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            status=$(curl -sS -o /dev/null -w "%{http_code}" "${SERVICE_URL}/healthz" || echo "000")
+            if [ "${status}" = "200" ]; then
+              echo "Health check passed: ${SERVICE_URL}/healthz returned HTTP 200"
+              exit 0
+            fi
+            echo "Attempt ${attempt}: got HTTP ${status}; retrying in 5s..."
+            sleep 5
+          done
+          echo "Health check failed for ${SERVICE_URL}/healthz" >&2
+          exit 1
+
+      - name: Register Telegram webhook
+        env:
+          SERVICE_URL: ${{ steps.tf-out.outputs.service_url }}
+        run: |
+          TELEGRAM_BOT_TOKEN=$(gcloud secrets versions access latest --secret="TELEGRAM_BOT_TOKEN" --project="${GCP_PROJECT_ID}")
+          TELEGRAM_WEBHOOK_SECRET=$(gcloud secrets versions access latest --secret="TELEGRAM_WEBHOOK_SECRET" --project="${GCP_PROJECT_ID}")
+          echo "::add-mask::${TELEGRAM_BOT_TOKEN}"
+          echo "::add-mask::${TELEGRAM_WEBHOOK_SECRET}"
+          export TELEGRAM_BOT_TOKEN TELEGRAM_WEBHOOK_SECRET
+          python -m ac_controller.cli set-webhook --url "${SERVICE_URL}/webhook/telegram"

@@ -144,6 +144,45 @@ class TelegramBotClient:
         logger.info("Deleted Telegram webhook (drop_pending_updates=%s).", drop_pending_updates)
         return data
 
+    def set_webhook(
+        self,
+        url: str,
+        *,
+        secret_token: str | None = None,
+        drop_pending_updates: bool = False,
+    ) -> dict[str, Any]:
+        """Register an HTTPS webhook URL with Telegram using X-Telegram-Bot-Api-Secret-Token."""
+        cleaned_url = str(url or "").strip()
+        if not cleaned_url.startswith("https://") or len(cleaned_url) <= len("https://"):
+            logger.error("Rejected Telegram setWebhook call: URL must start with https://.")
+            raise TelegramError("Telegram webhook URL must be a valid https:// URL.")
+
+        resolved_secret = (
+            secret_token if secret_token is not None else get_secret("TELEGRAM_WEBHOOK_SECRET")
+        )
+        cleaned_secret = str(resolved_secret or "").strip()
+        if not cleaned_secret:
+            logger.error("Rejected Telegram setWebhook call: TELEGRAM_WEBHOOK_SECRET is required.")
+            raise TelegramError("TELEGRAM_WEBHOOK_SECRET is required to register a webhook.")
+
+        payload: dict[str, Any] = {
+            "url": cleaned_url,
+            "secret_token": cleaned_secret,
+            "allowed_updates": ["message", "edited_message"],
+            "drop_pending_updates": bool(drop_pending_updates),
+        }
+        try:
+            data = self._post("setWebhook", payload)
+        except TelegramError as exc:
+            safe_msg = str(exc).replace(cleaned_secret, "[REDACTED]")
+            raise TelegramError(safe_msg) from None
+        logger.info(
+            "Registered Telegram webhook: url=%s drop_pending_updates=%s",
+            cleaned_url,
+            bool(drop_pending_updates),
+        )
+        return data
+
 
 __all__ = [
     "DEFAULT_TELEGRAM_API_BASE",

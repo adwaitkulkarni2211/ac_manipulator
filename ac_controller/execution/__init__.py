@@ -12,6 +12,9 @@ from .runner import (
     RetryablePhaseError,
 )
 from .schedulers import (
+    CloudTasksError,
+    CloudTasksScheduler,
+    DEFAULT_CLOUD_TASKS_API_BASE,
     DEFAULT_MAX_TOMBSTONES,
     DuplicateTaskError,
     InMemoryPhaseScheduler,
@@ -22,6 +25,9 @@ from .schedulers import (
 from .worker import PhaseTaskWorker
 
 __all__ = [
+    "CloudTasksError",
+    "CloudTasksScheduler",
+    "DEFAULT_CLOUD_TASKS_API_BASE",
     "DEFAULT_MAX_TOMBSTONES",
     "DEFAULT_RETRY_DELAY_S",
     "DeviceOfflineError",

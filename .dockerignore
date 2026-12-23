@@ -1,0 +1,28 @@
+# Local secrets and environment files
+.env
+.env*
+
+# Python virtual environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Git, IDE, and agent tooling
+.git/
+.github/
+.vscode/
+.agents/
+
+# Non-runtime repository directories and notes
+recon/
+tests/
+openspec/
+plan/
+infra/
+notes.txt
+*.md
