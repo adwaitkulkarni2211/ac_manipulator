@@ -223,8 +223,8 @@ def create_app(
             return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
         return None
 
-    @app.get("/healthz")
-    async def healthz() -> dict[str, str]:
+    @app.get("/health")
+    async def health() -> dict[str, str]:
         return {"status": "ok"}
 
     @app.post("/webhook/telegram")

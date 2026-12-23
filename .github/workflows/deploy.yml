@@ -81,28 +81,28 @@ jobs:
         working-directory: infra
         run: echo "service_url=$(terraform output -raw service_url)" >> "$GITHUB_OUTPUT"
 
-      - name: Verify /healthz endpoint
+      - name: Verify /health endpoint
         env:
           SERVICE_URL: ${{ steps.tf-out.outputs.service_url }}
         run: |
           for attempt in 1 2 3 4 5 6; do
-            status=$(curl -sS -o /dev/null -w "%{http_code}" "${SERVICE_URL}/healthz" || echo "000")
+            status=$(curl -sS -o /dev/null -w "%{http_code}" "${SERVICE_URL}/health" || echo "000")
             if [ "${status}" = "200" ]; then
-              echo "Health check passed: ${SERVICE_URL}/healthz returned HTTP 200"
+              echo "Health check passed: ${SERVICE_URL}/health returned HTTP 200"
               exit 0
             fi
             echo "Attempt ${attempt}: got HTTP ${status}; retrying in 5s..."
             sleep 5
           done
-          echo "Health check failed for ${SERVICE_URL}/healthz" >&2
+          echo "Health check failed for ${SERVICE_URL}/health" >&2
           exit 1
 
       - name: Register Telegram webhook
         env:
           SERVICE_URL: ${{ steps.tf-out.outputs.service_url }}
         run: |
-          TELEGRAM_BOT_TOKEN=$(gcloud secrets versions access latest --secret="TELEGRAM_BOT_TOKEN" --project="${GCP_PROJECT_ID}")
-          TELEGRAM_WEBHOOK_SECRET=$(gcloud secrets versions access latest --secret="TELEGRAM_WEBHOOK_SECRET" --project="${GCP_PROJECT_ID}")
+          TELEGRAM_BOT_TOKEN=$(gcloud secrets versions access latest --secret="TELEGRAM_BOT_TOKEN" --project="${GCP_PROJECT_ID}" | tr -d '\r\n')
+          TELEGRAM_WEBHOOK_SECRET=$(gcloud secrets versions access latest --secret="TELEGRAM_WEBHOOK_SECRET" --project="${GCP_PROJECT_ID}" | tr -d '\r\n')
           echo "::add-mask::${TELEGRAM_BOT_TOKEN}"
           echo "::add-mask::${TELEGRAM_WEBHOOK_SECRET}"
           export TELEGRAM_BOT_TOKEN TELEGRAM_WEBHOOK_SECRET

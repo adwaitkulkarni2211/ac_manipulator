@@ -15,7 +15,7 @@ Under the hood, the Carrier Wi-Fi-CMI AC runs on **Tuya** hardware. Instead of t
 ```text
   You (Terminal / Telegram Phone / Webhook)
            │
-           ├──► ac_controller/server.py            ◄── FastAPI (`GET /healthz`, `POST /webhook/telegram`, `POST /tasks/run-phase` with OIDC)
+           ├──► ac_controller/server.py            ◄── FastAPI (`GET /health`, `POST /webhook/telegram`, `POST /tasks/run-phase` with OIDC)
            ├──► ac_controller/cli.py               ◄── CLI (`status`, `on`, `off`, `step`, `set`, `plan`, `run-phase`, `local-bot`, `set-webhook`)
            │         │
            │         ▼
@@ -92,7 +92,7 @@ Timed sequences (like turning the AC on and blanking the front LED 16 seconds la
 The Telegram integration shares one transport-agnostic domain layer (`ac_controller/telegram/service.py` + `ac_controller/execution/worker.py`) across both FastAPI (`ac_controller/server.py`) and local polling (`ac_controller/cli.py local-bot`), using a direct `httpx` client (`telegram/client.py`), reply formatters (`telegram/formatting.py`), and centralized secret/traceback sanitizer (`telegram/sanitizer.py`).
 
 ### HTTP Endpoints (`ac_controller/server.py`)
-- **`GET /healthz`**: Liveness check returning `{"status": "ok"}`.
+- **`GET /health`**: Liveness check returning `{"status": "ok"}` (avoids `/*z` paths, which Cloud Run's Google Front End reserves at the edge).
 - **`POST /webhook/telegram`**: Validates `X-Telegram-Bot-Api-Secret-Token` in constant time (`hmac.compare_digest`; returns HTTP `403` on mismatch), silently ignores non-allowlisted `chat.id` senders (HTTP `200`, `WARNING` log, zero reply), deduplicates incoming updates via deterministic task IDs (`u{update_id}-p1` / `u{update_id}-off-led`) **before** cancelling older pending plans, and replies `< 5s`.
 - **`POST /tasks/run-phase`**: Executes one scheduled phase payload (`{plan_id, phase_number, plan, attempt?}`, falling back to `X-CloudTasks-TaskRetryCount + 1` when `attempt` is omitted). Returns HTTP `503` on retryable deferrals while retries remain, HTTP `200` quietly on success, and HTTP `200` (`"status": "failed_permanently"`) after sending one sanitized Telegram alert on non-retryable or retry-exhausted failure.
 
@@ -218,7 +218,7 @@ Cloud Run (ac-controller, min=0)
 - **`Dockerfile` / `.dockerignore`**: Slim `python:3.12-slim` non-root container (`USER app`) listening on `${PORT:-8080}`, excluding `.env*`, `.venv/`, `recon/`, `tests/`, `openspec/`, `plan/`, `infra/`, `.github/`, and `notes.txt`.
 - **`infra/` (`versions.tf`, `variables.tf`, `main.tf`, `outputs.tf`)**: Flat Terraform root with remote `backend "gcs" {}`. Provisions required GCP APIs, Artifact Registry repo (keeps 2 most recent images), private GCS config bucket (bucket + IAM **only**—never manages `config.toml`), Cloud Tasks queue (`max_attempts = 4`), least-privilege `ac-controller-runtime` SA with IAM bindings to the 6 existing Secret Manager secrets (`data.google_secret_manager_secret`), deterministic Cloud Run target/OIDC URL wiring, and scale-to-zero Cloud Run v2 with `TELEGRAM_ALLOWED_CHAT_ID`.
 - **`.github/workflows/ci.yml`** (PRs): Runs offline `unittest` suite, Docker build check, `terraform fmt -check` / `terraform validate`, and keyless `terraform plan` on same-repo PRs.
-- **`.github/workflows/deploy.yml`** (push to `main` / manual dispatch): Runs tests, authenticates via WIF (no static JSON keys), ensures Artifact Registry exists, builds & pushes the SHA-tagged image, runs `terraform apply` (without touching `config.toml`), checks `GET /healthz`, and registers the Telegram webhook via `python -m ac_controller.cli set-webhook`.
+- **`.github/workflows/deploy.yml`** (push to `main` / manual dispatch): Runs tests, authenticates via WIF (no static JSON keys), ensures Artifact Registry exists, builds & pushes the SHA-tagged image, runs `terraform apply` (without touching `config.toml`), checks `GET /health`, and registers the Telegram webhook via `python -m ac_controller.cli set-webhook`.
 - **`.github/workflows/sync-config.yml`** (**manual `workflow_dispatch` only**): Explicitly uploads `config.toml` to `gs://${GCP_PROJECT_ID}-config/config.toml` so normal code merges never overwrite live prompt/model edits in GCS.
 
 ### Operator Runbook

@@ -14,7 +14,7 @@ Deploy `ac_controller`, the Telegram webhook, and the chained phase runner on Go
 - Add a lightweight Python web server (FastAPI + Uvicorn) exposing:
   - `POST /webhook/telegram` — Receives Telegram updates, runs `ACPlanner` + `validate_plan`, and enqueues Phase 1 in Cloud Tasks.
   - `POST /tasks/run-phase` — Executes one phase via `PhaseRunner` and chains `Phase N + 1` on success.
-  - `GET /healthz` — Health check endpoint.
+  - `GET /health` — Health check endpoint.
 - Package with a minimal `Dockerfile` and `.dockerignore` (strictly excluding `.env`, `.venv/`, `recon/`, `tests/`, `openspec/`).
 - Always run `CarrierAC` in **Cloud transport** mode from GCP (home LAN is unreachable from Cloud Run).
 
