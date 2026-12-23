@@ -119,6 +119,63 @@ class TelegramTests(unittest.TestCase):
                 client409.get_updates(timeout=1)
         self.assertIn("--delete-webhook", "\n".join(logs409.output))
 
+    def test_client_set_webhook_validates_and_redacts_secrets(self) -> None:
+        token = "111222333:AAHsetWebhookTokenValue12345"
+        secret = "super-webhook-secret-xyz"
+        captured: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertTrue(str(request.url).endswith("/setWebhook"))
+            captured.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True, "result": True})
+
+        client = TelegramBotClient(
+            token,
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        with self.assertLogs("ac_controller.telegram.client", level="INFO") as logs:
+            res = client.set_webhook(
+                "https://ac.run.app/webhook/telegram",
+                secret_token=secret,
+                drop_pending_updates=True,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(
+            captured[0],
+            {
+                "url": "https://ac.run.app/webhook/telegram",
+                "secret_token": secret,
+                "allowed_updates": ["message", "edited_message"],
+                "drop_pending_updates": True,
+            },
+        )
+        joined = "\n".join(logs.output)
+        self.assertIn("https://ac.run.app/webhook/telegram", joined)
+        self.assertNotIn(secret, joined)
+        self.assertNotIn(token, joined)
+
+        with self.assertLogs("ac_controller.telegram.client", level="ERROR"):
+            with self.assertRaises(TelegramError):
+                client.set_webhook("http://insecure.example.com/webhook", secret_token=secret)
+
+        with self.assertLogs("ac_controller.telegram.client", level="ERROR"):
+            with self.assertRaises(TelegramError):
+                client.set_webhook("https://ac.run.app/webhook/telegram", secret_token="   ")
+        self.assertEqual(len(captured), 1)
+
+        def fail_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, json={"ok": False, "error_code": 400, "description": f"bad {secret}"})
+
+        client_fail = TelegramBotClient(
+            token,
+            http_client=httpx.Client(transport=httpx.MockTransport(fail_handler)),
+        )
+        with self.assertLogs("ac_controller.telegram.client", level="ERROR"):
+            with self.assertRaises(TelegramError) as ctx:
+                client_fail.set_webhook("https://ac.run.app/webhook/telegram", secret_token=secret)
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertNotIn(token, str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

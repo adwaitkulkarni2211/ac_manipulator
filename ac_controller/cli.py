@@ -133,6 +133,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly delete any active Telegram webhook before polling.",
     )
 
+    p_set_webhook = sub.add_parser(
+        "set-webhook",
+        help="Register an HTTPS webhook URL with Telegram using TELEGRAM_WEBHOOK_SECRET.",
+    )
+    p_set_webhook.add_argument(
+        "--url",
+        required=True,
+        help="Public HTTPS webhook endpoint (e.g. https://<service>.run.app/webhook/telegram).",
+    )
+    p_set_webhook.add_argument(
+        "--drop-pending-updates",
+        action="store_true",
+        help="Drop pending Telegram updates when registering the webhook.",
+    )
+
     return parser
 
 
@@ -262,6 +277,21 @@ def main(argv: list[str] | None = None) -> int:
             poll_timeout=args.poll_timeout,
             delete_webhook=args.delete_webhook,
         )
+
+    if args.command == "set-webhook":
+        webhook_secret = get_secret("TELEGRAM_WEBHOOK_SECRET")
+        try:
+            client = TelegramBotClient()
+            client.set_webhook(
+                args.url,
+                secret_token=webhook_secret,
+                drop_pending_updates=args.drop_pending_updates,
+            )
+        except TelegramError as exc:
+            logger.error("Failed to register Telegram webhook: %s", exc)
+            return 1
+        print(f"Registered Telegram webhook: {args.url.strip()}")
+        return 0
 
     if args.command == "list-dps":
         rows = [

@@ -15,19 +15,20 @@ Under the hood, the Carrier Wi-Fi-CMI AC runs on **Tuya** hardware. Instead of t
 ```text
   You (Terminal / Telegram Phone / Webhook)
            │
-           ├──► ac_controller/server.py            ◄── FastAPI (`GET /healthz`, `POST /webhook/telegram`, `POST /tasks/run-phase`)
-           ├──► ac_controller/cli.py               ◄── CLI (`status`, `on`, `off`, `step`, `set`, `plan`, `run-phase`, `local-bot`)
+           ├──► ac_controller/server.py            ◄── FastAPI (`GET /healthz`, `POST /webhook/telegram`, `POST /tasks/run-phase` with OIDC)
+           ├──► ac_controller/cli.py               ◄── CLI (`status`, `on`, `off`, `step`, `set`, `plan`, `run-phase`, `local-bot`, `set-webhook`)
            │         │
            │         ▼
            │    ac_controller/telegram/            ◄── `client.py`, `sanitizer.py`, `formatting.py`, `service.py`
            │         │
            │         ▼
-           │    ac_controller/execution/           ◄── `runner.py`, `worker.py`, `schedulers/{base.py,local.py}` (+ Step 3 `cloud_tasks.py`)
+           │    ac_controller/execution/           ◄── `runner.py`, `worker.py`, `schedulers/{base.py,local.py,cloud_tasks.py}`
            │         │
            │         ├──► ac_controller/planning/  ◄── `llm.py` (Gemini REST), `planner.py`, `validator.py`
            │         └──► ac_controller/ac/        ◄── `dps.py` (31 DPs), `models.py` (`ACState`), `client.py` (Tuya Cloud v2.0)
            │
-           └──► ac_controller/config.py            ◄── TOML/GCS config & `.env`/Secret Manager loader
+           ├──► ac_controller/config.py            ◄── TOML/GCS config & `.env`/Secret Manager loader
+           └──► ac_controller/gcp_auth.py          ◄── Shared GCP OAuth token helper (ADC + Metadata Server)
            │
            ▼
    Tuya Cloud OpenAPI (v2.0)
@@ -39,8 +40,9 @@ Under the hood, the Carrier Wi-Fi-CMI AC runs on **Tuya** hardware. Instead of t
 ac_controller/
 ├── __init__.py                 # Stable top-level public API re-exports (no FastAPI import)
 ├── config.py                   # TOML/GCS config & .env/Secret Manager secrets
-├── cli.py                      # Entrypoint: python -m ac_controller.cli (+ local-bot)
-├── server.py                   # Entrypoint: uvicorn ac_controller.server:app
+├── gcp_auth.py                 # Shared GCP OAuth token acquisition (google-auth ADC + Metadata Server)
+├── cli.py                      # Entrypoint: python -m ac_controller.cli (+ local-bot, set-webhook)
+├── server.py                   # Entrypoint: uvicorn ac_controller.server:app (OIDC-protected /tasks/run-phase)
 ├── ac/
 │   ├── dps.py                  # 31 Carrier CMI DP specs & coercion rules
 │   ├── models.py               # Pure ACState dataclass (decoupled from tinytuya)
@@ -55,7 +57,7 @@ ac_controller/
 │   └── schedulers/
 │       ├── base.py             # PhaseScheduler protocol, ScheduledPhase, DuplicateTaskError
 │       ├── local.py            # RecordingScheduler, InMemoryPhaseScheduler
-│       └── cloud_tasks.py      # (Planned Step 3 drop-in for GCP Cloud Tasks)
+│       └── cloud_tasks.py      # CloudTasksScheduler (Cloud Tasks v2 REST via httpx + OIDC)
 └── telegram/
     ├── client.py               # TelegramMessenger protocol, TelegramError, TelegramBotClient
     ├── sanitizer.py            # Secret, bot-URL, device-ID, and traceback scrubbers
@@ -192,6 +194,38 @@ runner = PhaseRunner(ac, scheduler)
 start_res = runner.start_plan(validated)
 print(start_res.status, scheduler.scheduled)
 ```
+
+---
+
+## 5.5. GCP Serverless Deployment & Runbook (Step 3)
+
+`ac_controller` runs 24/7 on **Google Cloud Run v2** (`min_instance_count = 0`, `max_instance_count = 2`, `cpu_idle = true`) paired with **Cloud Tasks** (`ac-phase-queue`, `max_attempts = 4`) in `asia-south1`, managed declaratively under `infra/` and deployed via keyless GitHub Actions Workload Identity Federation (WIF).
+
+```text
+Telegram Phone
+     │  POST /webhook/telegram (+ X-Telegram-Bot-Api-Secret-Token)
+     ▼
+Cloud Run (ac-controller, min=0)
+     ├──► CloudTasksScheduler (httpx -> Cloud Tasks v2 REST)
+     │         └──► ac-phase-queue (max_attempts=4, OIDC token as ac-controller-runtime)
+     │                   └──► POST /tasks/run-phase (Authorization: Bearer <Google OIDC JWT>)
+     │                             └──► OIDCTaskVerifier -> PhaseTaskWorker -> Tuya Cloud
+     ├──► GCS config bucket (gs://<project>-config/config.toml, TTL cached)
+     └──► Secret Manager (6 secrets mounted as env vars; never in Terraform state)
+```
+
+### Infrastructure & Workflows
+- **`Dockerfile` / `.dockerignore`**: Slim `python:3.12-slim` non-root container (`USER app`) listening on `${PORT:-8080}`, excluding `.env*`, `.venv/`, `recon/`, `tests/`, `openspec/`, `plan/`, `infra/`, `.github/`, and `notes.txt`.
+- **`infra/` (`versions.tf`, `variables.tf`, `main.tf`, `outputs.tf`)**: Flat Terraform root with remote `backend "gcs" {}`. Provisions required GCP APIs, Artifact Registry repo (keeps 2 most recent images), private GCS config bucket (bucket + IAM **only**—never manages `config.toml`), Cloud Tasks queue (`max_attempts = 4`), least-privilege `ac-controller-runtime` SA with IAM bindings to the 6 existing Secret Manager secrets (`data.google_secret_manager_secret`), deterministic Cloud Run target/OIDC URL wiring, and scale-to-zero Cloud Run v2 with `TELEGRAM_ALLOWED_CHAT_ID`.
+- **`.github/workflows/ci.yml`** (PRs): Runs offline `unittest` suite, Docker build check, `terraform fmt -check` / `terraform validate`, and keyless `terraform plan` on same-repo PRs.
+- **`.github/workflows/deploy.yml`** (push to `main` / manual dispatch): Runs tests, authenticates via WIF (no static JSON keys), ensures Artifact Registry exists, builds & pushes the SHA-tagged image, runs `terraform apply` (without touching `config.toml`), checks `GET /healthz`, and registers the Telegram webhook via `python -m ac_controller.cli set-webhook`.
+- **`.github/workflows/sync-config.yml`** (**manual `workflow_dispatch` only**): Explicitly uploads `config.toml` to `gs://${GCP_PROJECT_ID}-config/config.toml` so normal code merges never overwrite live prompt/model edits in GCS.
+
+### Operator Runbook
+1. **Initial go-live**: Merge to `main` (runs `deploy.yml`), then click **Run workflow** once on `sync-config.yml` to seed `gs://<project>-config/config.toml`.
+2. **Updating `config.toml` from git**: Edit `config.toml`, merge, then explicitly trigger `sync-config.yml`.
+3. **Switching back to local laptop testing**: Run `.\.venv\Scripts\python.exe -m ac_controller.cli local-bot --delete-webhook`.
+4. **Re-attaching Cloud Run webhook**: Run `.\.venv\Scripts\python.exe -m ac_controller.cli set-webhook --url "https://<service-url>/webhook/telegram"` (or re-run `deploy.yml`).
 
 ---
 

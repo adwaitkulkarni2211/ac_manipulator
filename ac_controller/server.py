@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hmac
 import logging
+import os
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from fastapi import FastAPI, Header, Request
@@ -11,11 +13,109 @@ from fastapi.responses import JSONResponse
 
 from .ac import CarrierAC
 from .config import get_secret
-from .execution import InMemoryPhaseScheduler, PhaseScheduler, PhaseTaskWorker
+from .execution import (
+    CloudTasksScheduler,
+    InMemoryPhaseScheduler,
+    PhaseScheduler,
+    PhaseTaskWorker,
+)
 from .planning import ACPlanner
 from .telegram import TelegramBotClient, TelegramBotService
 
 logger = logging.getLogger(__name__)
+
+TaskAuthVerifier = Callable[[str | None], Mapping[str, Any]]
+_ALLOWED_GOOGLE_ISSUERS = frozenset({"accounts.google.com", "https://accounts.google.com"})
+
+
+class OIDCAuthError(Exception):
+    """Raised when OIDC Bearer token verification fails on /tasks/run-phase."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+def _default_google_id_token_verifier(token: str, audience: str) -> Mapping[str, Any]:
+    from google.auth.transport.requests import Request as GoogleAuthRequest
+    from google.oauth2 import id_token
+
+    return id_token.verify_oauth2_token(token, GoogleAuthRequest(), audience=audience)
+
+
+class OIDCTaskVerifier:
+    """Verifies Google-signed OIDC Bearer tokens sent by Cloud Tasks to /tasks/run-phase."""
+
+    def __init__(
+        self,
+        *,
+        audience: str,
+        service_account_email: str,
+        token_verifier: Callable[[str, str], Mapping[str, Any]] | None = None,
+    ) -> None:
+        self.audience = audience.strip()
+        self.service_account_email = service_account_email.strip().lower()
+        self._token_verifier = token_verifier or _default_google_id_token_verifier
+        if not self.audience or not self.service_account_email:
+            raise ValueError("OIDCTaskVerifier requires non-empty audience and service_account_email.")
+
+    def __call__(self, authorization_header: str | None) -> Mapping[str, Any]:
+        raw = (authorization_header or "").strip()
+        parts = raw.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            logger.warning("Rejected /tasks/run-phase: missing or malformed Authorization Bearer header.")
+            raise OIDCAuthError(401, "Missing or invalid Authorization Bearer token.")
+
+        token = parts[1].strip()
+        try:
+            claims = self._token_verifier(token, self.audience)
+        except Exception as exc:
+            logger.warning(
+                "Rejected /tasks/run-phase: OIDC token verification failed (%s).",
+                type(exc).__name__,
+            )
+            raise OIDCAuthError(401, "Invalid OIDC Bearer token.") from None
+
+        if not isinstance(claims, Mapping):
+            logger.warning("Rejected /tasks/run-phase: OIDC verifier returned non-mapping claims.")
+            raise OIDCAuthError(401, "Invalid OIDC Bearer token claims.")
+
+        issuer = str(claims.get("iss") or "").strip()
+        if issuer and issuer not in _ALLOWED_GOOGLE_ISSUERS:
+            logger.warning("Rejected /tasks/run-phase: unexpected OIDC issuer %r.", issuer)
+            raise OIDCAuthError(401, "Invalid OIDC token issuer.")
+
+        if claims.get("email_verified") is not True:
+            logger.warning("Rejected /tasks/run-phase: OIDC email_verified claim is not true.")
+            raise OIDCAuthError(403, "OIDC token email is not verified.")
+
+        email = str(claims.get("email") or "").strip().lower()
+        if not email or not hmac.compare_digest(email, self.service_account_email):
+            logger.warning(
+                "Rejected /tasks/run-phase: unauthorized OIDC service account %r.",
+                email or "-",
+            )
+            raise OIDCAuthError(403, "Unauthorized OIDC service account.")
+
+        logger.info("Verified OIDC invocation on /tasks/run-phase for service account %s.", email)
+        return claims
+
+
+def build_default_scheduler() -> PhaseScheduler:
+    """Select CloudTasksScheduler in cloud environments, else InMemoryPhaseScheduler locally."""
+    cloud_queue = os.getenv("CLOUD_TASKS_QUEUE", "").strip()
+    k_service = os.getenv("K_SERVICE", "").strip()
+    if cloud_queue or k_service:
+        scheduler = CloudTasksScheduler.from_env()
+        logger.info(
+            "Selected CloudTasksScheduler backend: queue=%s",
+            scheduler.queue_path,
+        )
+        return scheduler
+
+    logger.info("Selected InMemoryPhaseScheduler backend for local runtime.")
+    return InMemoryPhaseScheduler()
 
 
 def _build_default_runtime(
@@ -51,15 +151,17 @@ def create_app(
     phase_worker: PhaseTaskWorker | None = None,
     webhook_secret: str | None = None,
     scheduler: PhaseScheduler | None = None,
+    task_auth_verifier: TaskAuthVerifier | None = None,
 ) -> FastAPI:
     """Create the FastAPI app with injectable services for offline testing."""
     logging.getLogger("httpx").setLevel(logging.WARNING)
     app = FastAPI(title="Carrier AC Telegram Controller", version="1.0.0")
     state: dict[str, Any] = {
-        "scheduler": scheduler if scheduler is not None else InMemoryPhaseScheduler(),
+        "scheduler": scheduler if scheduler is not None else build_default_scheduler(),
         "bot_service": bot_service,
         "phase_worker": phase_worker,
         "webhook_secret": webhook_secret,
+        "task_auth_verifier": task_auth_verifier,
     }
 
     def get_bot_service() -> TelegramBotService:
@@ -82,6 +184,44 @@ def create_app(
         if state["webhook_secret"] is not None:
             return str(state["webhook_secret"]).strip()
         return get_secret("TELEGRAM_WEBHOOK_SECRET").strip()
+
+    def verify_task_request(authorization: str | None) -> JSONResponse | None:
+        injected = state["task_auth_verifier"]
+        if injected is not None:
+            try:
+                injected(authorization)
+            except OIDCAuthError as exc:
+                return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+            return None
+
+        k_service = os.getenv("K_SERVICE", "").strip()
+        expected_sa = os.getenv("CLOUD_TASKS_OIDC_SERVICE_ACCOUNT", "").strip()
+        explicit_aud = os.getenv("CLOUD_TASKS_OIDC_AUDIENCE", "").strip()
+        expected_aud = (explicit_aud or os.getenv("CLOUD_TASKS_TARGET_URL", "")).strip()
+
+        if not (k_service or expected_sa or explicit_aud):
+            return None
+
+        if not expected_sa or not expected_aud:
+            logger.error(
+                "Fail-closed on /tasks/run-phase: OIDC auth required (K_SERVICE=%s) "
+                "but CLOUD_TASKS_OIDC_SERVICE_ACCOUNT or CLOUD_TASKS_OIDC_AUDIENCE is missing.",
+                k_service or "-",
+            )
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "OIDC task authentication is misconfigured."},
+            )
+
+        verifier = OIDCTaskVerifier(
+            audience=expected_aud,
+            service_account_email=expected_sa,
+        )
+        try:
+            verifier(authorization)
+        except OIDCAuthError as exc:
+            return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+        return None
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -122,11 +262,16 @@ def create_app(
     @app.post("/tasks/run-phase")
     async def run_phase_task(
         request: Request,
+        authorization: str | None = Header(default=None, alias="Authorization"),
         x_cloudtasks_taskretrycount: str = Header(
             default="",
             alias="X-CloudTasks-TaskRetryCount",
         ),
     ) -> JSONResponse:
+        auth_error = verify_task_request(authorization)
+        if auth_error is not None:
+            return auth_error
+
         try:
             payload = await request.json()
         except ValueError:
@@ -172,4 +317,11 @@ def create_app(
 
 app = create_app()
 
-__all__ = ["app", "create_app"]
+__all__ = [
+    "OIDCAuthError",
+    "OIDCTaskVerifier",
+    "TaskAuthVerifier",
+    "app",
+    "build_default_scheduler",
+    "create_app",
+]

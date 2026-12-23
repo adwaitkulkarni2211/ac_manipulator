@@ -13,11 +13,10 @@ from urllib.parse import quote
 import httpx
 from dotenv import load_dotenv
 
+from .gcp_auth import GCPAuthError, get_gcp_access_token
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = _REPO_ROOT / "config.toml"
-_METADATA_TOKEN_URL = (
-    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
-)
 
 
 class ConfigError(RuntimeError):
@@ -35,37 +34,11 @@ def _parse_gs_uri(uri: str) -> tuple[str, str]:
 
 
 def _get_gcp_access_token(http_client: httpx.Client | None = None) -> str:
-    """Obtain a GCP OAuth access token from google-auth (if installed) or Metadata Server."""
+    """Delegate GCP OAuth access token acquisition to shared gcp_auth helper."""
     try:
-        import google.auth  # type: ignore[import-not-found]
-        from google.auth.transport.requests import Request as GoogleAuthRequest  # type: ignore[import-not-found]
-
-        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-        creds.refresh(GoogleAuthRequest())
-        if creds.token:
-            return str(creds.token)
-    except ImportError:
-        pass
-
-    headers = {"Metadata-Flavor": "Google"}
-    try:
-        if http_client is not None:
-            resp = http_client.get(_METADATA_TOKEN_URL, headers=headers, timeout=5.0)
-        else:
-            with httpx.Client(timeout=5.0) as client:
-                resp = client.get(_METADATA_TOKEN_URL, headers=headers)
-        if resp.status_code >= 400:
-            raise ConfigError(
-                f"GCP Metadata Server returned HTTP {resp.status_code} while fetching access token."
-            )
-        token = resp.json().get("access_token", "")
-        if not token:
-            raise ConfigError("GCP Metadata Server response missing access_token.")
-        return str(token)
-    except httpx.RequestError as exc:
-        raise ConfigError(
-            "Unable to obtain GCP access token from google-auth or GCP Metadata Server."
-        ) from exc
+        return get_gcp_access_token(http_client=http_client)
+    except GCPAuthError as exc:
+        raise ConfigError(str(exc)) from exc
 
 
 def _fetch_gcs_text(uri: str, *, http_client: httpx.Client | None = None) -> str:

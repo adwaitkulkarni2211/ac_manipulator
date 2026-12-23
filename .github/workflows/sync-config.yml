@@ -1,0 +1,31 @@
+name: Sync config.toml to GCS
+
+# Manual-only by design: zero automatic push or pull_request triggers so code
+# merges never overwrite live prompt/model edits made directly in GCS.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  sync-config:
+    name: Upload config.toml to GCS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Upload repository config.toml to private GCS bucket
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: gcloud storage cp config.toml "gs://${GCP_PROJECT_ID}-config/config.toml"

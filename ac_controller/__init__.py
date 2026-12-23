@@ -3,6 +3,8 @@
 from .ac import ACState, CarrierAC, CarrierACError, DP_BY_CODE, DPSpec, DeviceOfflineError, RetryablePhaseError
 from .config import ConfigError, clear_config_cache, get_config, get_secret, load_config
 from .execution import (
+    CloudTasksError,
+    CloudTasksScheduler,
     DEFAULT_RETRY_DELAY_S,
     MAX_PHASE_RETRIES,
     DuplicateTaskError,
@@ -42,6 +44,8 @@ __all__ = [
     "ACState",
     "CarrierAC",
     "CarrierACError",
+    "CloudTasksError",
+    "CloudTasksScheduler",
     "ConfigError",
     "DEFAULT_RETRY_DELAY_S",
     "DP_BY_CODE",

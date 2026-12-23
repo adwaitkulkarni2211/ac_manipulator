@@ -217,6 +217,33 @@ class CLITests(unittest.TestCase):
         self.assertEqual(scheduler.list_tasks(), [])
         self.assertEqual(len(messenger.sent), 1)
 
+    def test_cli_set_webhook_command(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(
+            ["set-webhook", "--url", "https://ac.run.app/webhook/telegram", "--drop-pending-updates"]
+        )
+        self.assertEqual(args.command, "set-webhook")
+        self.assertEqual(args.url, "https://ac.run.app/webhook/telegram")
+        self.assertTrue(args.drop_pending_updates)
+
+        mock_client = MagicMock()
+        mock_client.set_webhook.return_value = {"ok": True, "result": True}
+        stdout_buf = io.StringIO()
+        with (
+            patch("ac_controller.cli.get_secret", return_value="hook-secret-abc"),
+            patch("ac_controller.cli.TelegramBotClient", return_value=mock_client),
+            redirect_stdout(stdout_buf),
+        ):
+            code = main(["set-webhook", "--url", "https://ac.run.app/webhook/telegram"])
+        self.assertEqual(code, 0)
+        mock_client.set_webhook.assert_called_once_with(
+            "https://ac.run.app/webhook/telegram",
+            secret_token="hook-secret-abc",
+            drop_pending_updates=False,
+        )
+        self.assertIn("https://ac.run.app/webhook/telegram", stdout_buf.getvalue())
+        self.assertNotIn("hook-secret-abc", stdout_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
