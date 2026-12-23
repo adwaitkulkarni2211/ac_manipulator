@@ -85,6 +85,8 @@ class TerraformInvariantTests(unittest.TestCase):
         self.assertIn("CLOUD_TASKS_TARGET_URL", hcl)
         self.assertIn("CLOUD_TASKS_OIDC_AUDIENCE", hcl)
         self.assertIn("data.google_project.current.number", hcl)
+        self.assertIn('path = "/health"', hcl)
+        self.assertNotIn("/healthz", hcl)
 
 
 class GitHubWorkflowInvariantTests(unittest.TestCase):
@@ -104,7 +106,7 @@ class GitHubWorkflowInvariantTests(unittest.TestCase):
         self.assertNotIn("credentials_json", ci)
         self.assertNotIn("storage cp config.toml", ci)
 
-    def test_deploy_workflow_uses_wif_checks_healthz_sets_webhook_and_skips_config_upload(self) -> None:
+    def test_deploy_workflow_uses_wif_checks_health_sets_webhook_and_skips_config_upload(self) -> None:
         deploy = self._read_workflow("deploy.yml")
         self.assertIn("push:", deploy)
         self.assertIn("branches: [main]", deploy)
@@ -114,7 +116,9 @@ class GitHubWorkflowInvariantTests(unittest.TestCase):
         self.assertNotIn("credentials_json", deploy)
         self.assertIn("python -m unittest discover -s tests -v", deploy)
         self.assertIn("terraform apply", deploy)
-        self.assertIn("/healthz", deploy)
+        self.assertIn("/health", deploy)
+        self.assertNotIn("/healthz", deploy)
+        self.assertIn("tr -d '\\r\\n'", deploy)
         self.assertIn("python -m ac_controller.cli set-webhook", deploy)
         self.assertIn("::add-mask::", deploy)
         self.assertNotIn("storage cp config.toml", deploy)

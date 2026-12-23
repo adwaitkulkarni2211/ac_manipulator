@@ -1,4 +1,4 @@
-"""FastAPI TestClient tests for /healthz, /webhook/telegram, and /tasks/run-phase."""
+"""FastAPI TestClient tests for /health, /webhook/telegram, and /tasks/run-phase."""
 
 from __future__ import annotations
 
@@ -60,11 +60,13 @@ class ServerTests(unittest.TestCase):
         )
         return TestClient(app), ac, planner, scheduler, messenger
 
-    def test_healthz(self) -> None:
+    def test_health(self) -> None:
         client, *_ = self._make_app()
-        resp = client.get("/healthz")
+        resp = client.get("/health")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json(), {"status": "ok"})
+        # Cloud Run GFE reserves /*z paths; confirm /healthz is no longer exposed.
+        self.assertEqual(client.get("/healthz").status_code, 404)
 
     def test_webhook_secret_validation_and_routing(self) -> None:
         client, ac, _, _, messenger = self._make_app()
