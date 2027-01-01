@@ -19,6 +19,7 @@ from .execution import (
     PhaseScheduler,
     PhaseTaskWorker,
 )
+from .logging_config import configure_logging
 from .planning import ACPlanner
 from .telegram import TelegramBotClient, TelegramBotService
 
@@ -154,6 +155,7 @@ def create_app(
     task_auth_verifier: TaskAuthVerifier | None = None,
 ) -> FastAPI:
     """Create the FastAPI app with injectable services for offline testing."""
+    configure_logging()
     logging.getLogger("httpx").setLevel(logging.WARNING)
     app = FastAPI(title="Carrier AC Telegram Controller", version="1.0.0")
     state: dict[str, Any] = {
