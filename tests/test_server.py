@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import unittest
 from unittest.mock import MagicMock, patch
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from ac_controller.ac import ACState, CarrierACError, DeviceOfflineError
 from ac_controller.execution import CloudTasksScheduler, InMemoryPhaseScheduler, PhaseTaskWorker
+from ac_controller.logging_config import CloudJsonFormatter
 from ac_controller.planning import ACCommandPlan
 from ac_controller.server import OIDCTaskVerifier, build_default_scheduler, create_app
 from ac_controller.telegram import TelegramBotService
@@ -305,6 +307,18 @@ class ServerTests(unittest.TestCase):
                 sched_cloud = build_default_scheduler()
         self.assertIsInstance(sched_cloud, CloudTasksScheduler)
         self.assertIn("CloudTasksScheduler", "\n".join(logs_cloud.output))
+
+    def test_create_app_configures_json_logging_idempotently(self) -> None:
+        pkg_logger = logging.getLogger("ac_controller")
+        pkg_logger.handlers.clear()
+        pkg_logger.setLevel(logging.NOTSET)
+
+        self._make_app()
+        self._make_app()
+
+        self.assertEqual(pkg_logger.level, logging.INFO)
+        json_handlers = [h for h in pkg_logger.handlers if isinstance(h.formatter, CloudJsonFormatter)]
+        self.assertEqual(len(json_handlers), 1)
 
 
 if __name__ == "__main__":

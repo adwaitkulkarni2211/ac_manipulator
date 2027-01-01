@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock
 
+from ac_controller.ac.client import CarrierACError
 from ac_controller.ac.models import ACState
 from ac_controller.execution.schedulers import InMemoryPhaseScheduler
 from ac_controller.planning.planner import ACCommandPlan, PlannedCommand
@@ -179,6 +180,46 @@ class TelegramBotServiceTests(unittest.TestCase):
         self.assertEqual(res["status"], "clarification_needed")
         self.assertEqual(scheduler.list_tasks(), [])
         self.assertEqual(messenger.sent[0], (1001, "Did you mean 7 AM or 7 PM?"))
+
+    def test_plain_english_fails_fast_on_carrier_ac_error(self) -> None:
+        service, ac, planner, scheduler, messenger, _ = self._make_setup()
+        existing_cmd = PlannedCommand(phase=1, delay_s=600, params={"Power": False})
+        scheduler.schedule("existing", existing_cmd, 600, task_name="existing-p1")
+        ac.get_status.side_effect = CarrierACError(
+            "Tuya Cloud shadow properties query failed for dev-secret-999 using acc-secret-999: "
+            "{'code': 28841002, 'msg': 'IoT Core service subscription has expired.'}"
+        )
+
+        with self.assertLogs("ac_controller.telegram.service", level="ERROR") as err_logs:
+            res = service.handle_update(self._msg_update(81, 1001, "turn on at 25C"))
+
+        self.assertEqual(res, {"status": "error", "action": "plan"})
+        planner.plan.assert_not_called()
+        self.assertEqual([t.task_name for t in scheduler.list_tasks()], ["existing-p1"])
+        self.assertEqual(len(messenger.sent), 1)
+        chat_id, reply = messenger.sent[0]
+        self.assertEqual(chat_id, 1001)
+        self.assertIn("Could not fetch AC status", reply)
+        self.assertIn("28841002", reply)
+        self.assertNotIn("dev-secret-999", reply)
+        self.assertNotIn("acc-secret-999", reply)
+        self.assertIn("28841002", "\n".join(err_logs.output))
+
+    def test_plain_english_fails_fast_on_unexpected_status_error(self) -> None:
+        service, ac, planner, scheduler, messenger, _ = self._make_setup()
+        existing_cmd = PlannedCommand(phase=1, delay_s=600, params={"Power": False})
+        scheduler.schedule("existing", existing_cmd, 600, task_name="existing-p1")
+        ac.get_status.side_effect = RuntimeError("socket reset")
+
+        with self.assertLogs("ac_controller.telegram.service", level="ERROR"):
+            res = service.handle_update(self._msg_update(82, 1001, "turn off in 30 mins"))
+
+        self.assertEqual(res, {"status": "error", "action": "plan"})
+        planner.plan.assert_not_called()
+        self.assertEqual([t.task_name for t in scheduler.list_tasks()], ["existing-p1"])
+        self.assertEqual(len(messenger.sent), 1)
+        self.assertIn("Could not fetch AC status", messenger.sent[0][1])
+        self.assertIn("socket reset", messenger.sent[0][1])
 
 
 if __name__ == "__main__":

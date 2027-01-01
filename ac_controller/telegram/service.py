@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from ac_controller.ac.client import CarrierAC, CarrierACError
+from ac_controller.ac.client import CarrierAC
 from ac_controller.ac.models import ACState
 from ac_controller.execution.schedulers.base import DuplicateTaskError, PhaseScheduler
 from ac_controller.planning.planner import ACCommandPlan, ACPlanner, PlannedCommand
@@ -200,28 +200,22 @@ class TelegramBotService:
         return {"status": "ok", "action": "unknown_command"}
 
     def _handle_plain_english(self, text: str, *, chat_id: int, update_id: Any) -> dict[str, Any]:
-        state: ACState | None = None
         try:
-            state = self.ac.get_status()
+            state: ACState = self.ac.get_status()
             if state.online is False:
                 logger.warning(
                     "AC status reports online=False before planning update_id=%s; proceeding anyway.",
                     update_id,
                 )
-        except CarrierACError as exc:
-            logger.warning(
-                "Could not fetch live AC status before planning update_id=%s (%s); proceeding without state.",
-                update_id,
-                exc,
-            )
-            state = None
         except Exception as exc:
-            logger.warning(
-                "Unexpected error reading AC status before planning update_id=%s (%s); proceeding without state.",
+            logger.error(
+                "Failed to fetch live AC status before planning update_id=%s: %s",
                 update_id,
                 exc,
+                exc_info=True,
             )
-            state = None
+            self._reply_error(chat_id, "Could not fetch AC status", exc)
+            return {"status": "error", "action": "plan"}
 
         try:
             plan = self.planner.plan(text, state=state)
